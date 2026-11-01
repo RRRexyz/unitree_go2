@@ -8,5 +8,7 @@
 	<param name="pcds_dir" type="string" value = "/home/rex/project/rosbag_extract/btc_input/campus1/velodyne"/>
 	<param name="pose_file" type="string" value = "/home/rex/project/rosbag_extract/btc_input/campus1/pose.txt"/>
 	<param name="btc_db_file" type="string" value = "/home/rex/project/rosbag_extract/btc_input/campus1/btc_db.bin"/>
+	<!-- 数据库已存在时是否强制丢弃并重新提取 -->
+	<param name="force_rebuild" type="bool" value = "false"/>
 
 </launch>

@@ -3,6 +3,7 @@
 build/
 devel/
 logs/
+output.log
 
 # c++ project
 .clangd/
