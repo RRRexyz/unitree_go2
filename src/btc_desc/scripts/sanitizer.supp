@@ -1,0 +1,22 @@
+# LeakSanitizer 的抑制文件：第三方库在进程退出时还握着的全局单例、线程池不算本包的泄漏。
+# 语法是 leak:<符号或库名子串>，只要泄漏的调用栈里有一帧命中就忽略这条报告。
+# 如果之后确认某条被压掉的是我们自己代码的问题，把对应行删掉再跑一次即可。
+leak:libpcl_common
+leak:libpcl_kdtree
+leak:libpcl_search
+leak:libpcl_filters
+leak:libpcl_features
+leak:libpcl_segmentation
+leak:libpcl_octree
+leak:libpcl_io
+leak:libvtk
+leak:libopencv_core
+leak:libopencv_imgproc
+leak:libopencv_highgui
+leak:libopencv_calib3d
+leak:libtbb
+leak:libroscpp
+leak:librosconsole
+leak:libroslib
+leak:libxmlrpc
+leak:librosout
