@@ -311,13 +311,16 @@ public:
     // add descriptors to database
     void AddBtcDescs(const std::vector<BTC> &btcs_vec);
 
-    // save descriptors of data_base_ to file (binary, grouped by frame number)
+    // save the database to file (binary, grouped by frame number). Both the
+    // descriptors of data_base_ and the plane clouds of plane_cloud_vec_ are
+    // stored, frame_number_ being the index into plane_cloud_vec_.
     bool SaveBtcDatabase(const std::string &file);
 
-    // load descriptors from the file written by SaveBtcDatabase. Only
-    // descriptors are stored on disk: plane_cloud_vec_ stays empty, so a
-    // loaded database can be used for descriptor retrieval but not for the
-    // plane-to-plane geometric verification, which needs the plane clouds.
+    // load the database written by SaveBtcDatabase, descriptors and plane
+    // clouds are both restored, so a loaded database can be used both for
+    // descriptor retrieval and for the plane-to-plane geometric verification.
+    // Files of the old descriptor-only format still load, but leave
+    // plane_cloud_vec_ empty and can therefore not verify candidates.
     bool LoadBtcDatabase(const std::string &file);
 
     // Geometrical optimization by plane-to-plane icp

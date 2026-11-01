@@ -1,7 +1,7 @@
 <launch>
 
 	<env name="ROSCONSOLE_FORMAT" value="[${severity}] [${time:%Y-%m-%d %H:%M:%S}] [${node}]: ${message}"/>
-	<node pkg="btc_desc" type="btc_desc_node" name="loop_detection" output="screen" />
+	<node pkg="btc_desc" type="btc_desc_get_node" name="btc_desc_get" output="screen" />
 
 	<param name="cloud_overlap_thr" type="double" value = "0.5"/>
 	<param name="setting_path" type="string" value = "$(find btc_desc)/config/config_outdoor.yaml"/>

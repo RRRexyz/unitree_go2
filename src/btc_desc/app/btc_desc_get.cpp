@@ -14,8 +14,8 @@ int main(int argc, char **argv) {
     setlocale(LC_ALL, "");
     setlocale(LC_NUMERIC, "C");
     // 初始化节点
-    ros::init(argc, argv, "loop_detection");
-    ROS_INFO("回环检测节点启动！");
+    ros::init(argc, argv, "btc_desc_get");
+    ROS_INFO("BTC描述子提取节点启动！");
     ros::NodeHandle nh;
 
     // 读取rosparam
@@ -33,7 +33,7 @@ int main(int argc, char **argv) {
     // 数据库已经存在时是否强制丢弃并重新提取
     auto force_rebuild = nh.param<bool>("force_rebuild", false);
 
-    // 读取回环检测算法的参数
+    // 读取描述子提取算法的参数
     ConfigSetting config;
     load_config_setting(setting_path, config);
     ROS_INFO_STREAM("算法参数文件 " << setting_path << " 读取成功");
@@ -74,14 +74,22 @@ int main(int argc, char **argv) {
                     db_frame_ids.insert(single_std.frame_number_);
                 }
             }
+            const bool has_plane = !btc_manager->plane_cloud_vec_.empty();
+            // 有平面点云的库是按帧号稠密存的，缺帧才算库和数据集对不上；老格式只能看描述子覆盖了多少帧
+            const std::size_t db_frame_num = has_plane ? btc_manager->plane_cloud_vec_.size() : db_frame_ids.size();
             ROS_INFO_STREAM("已从文件加载描述子数据库：" << btc_db_file << "，耗时 " << elapsed_ms(load_begin)
                                                          << " ms");
-            ROS_INFO_STREAM("数据库中一共 " << db_frame_ids.size() << " 帧，" << db_btc_num << " 个BTC描述子");
-            ROS_INFO("注意：平面点云不落盘，加载后的数据库可以直接检索描述子，但做不了平面ICP校验");
-            if (db_frame_ids.size() != pose_list.size()) {
-                ROS_WARN_STREAM("数据库帧数(" << db_frame_ids.size() << ")与位姿文件帧数(" << pose_list.size()
-                                              << ")不一致：没有提取到描述子的帧不会写进数据库；"
-                                              << "如果这是中断后保存的半成品，把force_rebuild置为true重新提取");
+            ROS_INFO_STREAM("数据库中一共 " << db_frame_ids.size() << " 帧，" << db_btc_num << " 个BTC描述子，平面点云 "
+                                            << btc_manager->plane_cloud_vec_.size() << " 帧");
+            if (has_plane) {
+                ROS_INFO("描述子与平面点云都已恢复，可以直接用于新帧的回环检测");
+            } else {
+                ROS_WARN("数据库是老格式，只恢复了描述子、没有平面点云，做不了平面ICP校验，建议force_rebuild重新提取");
+            }
+            if (db_frame_num != pose_list.size()) {
+                ROS_WARN_STREAM("数据库帧数("
+                                << db_frame_num << ")与位姿文件帧数(" << pose_list.size()
+                                << ")不一致：如果这是中断后保存的半成品，把force_rebuild置为true重新提取");
             }
         }
     } else {

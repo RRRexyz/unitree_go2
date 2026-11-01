@@ -1,5 +1,6 @@
 #include "btc.h"
 
+#include <algorithm>
 #include <cstring>
 
 // Ceres >= 2.1 replaced LocalParameterization with Manifold.
@@ -648,13 +649,18 @@ void BtcDescManager::AddBtcDescs(const std::vector<BTC> &btcs_vec) {
 
 namespace {
 // Binary layout of the descriptor database (little endian, raw object bytes):
-//   magic[8] "BTCDBDB1" + uint32 frame number
-//   per frame: uint16 frame id + uint32 descriptor number + descriptors
+//   magic[8] "BTCDBDB1" + uint32 frame number + per frame: uint16 frame id +
+//      uint32 descriptor number + descriptors (legacy, descriptors only)
+//   magic[8] "BTCDBDB2" + uint32 frame number + per frame: uint16 frame id +
+//      uint32 plane number + planes + uint32 descriptor number + descriptors
+//   per plane point: 6 x float (x, y, z, normal_x, normal_y, normal_z)
 //   per descriptor: triangle_(3 x double) + center_(3 x double) + A/B/C binaries
 //   per binary: location_(3 x double) + uint32 array length + packed bit array + summary_(1B)
-const char kBtcDbMagic[8] = {'B', 'T', 'C', 'D', 'B', 'D', 'B', '1'};
-constexpr unsigned int kMaxOccupyNum  = 100000;    // reject corrupted files
-constexpr unsigned int kMaxBtcPerFrame = 1000000;  // reject corrupted files
+const char             kBtcDbMagicV1[8] = {'B', 'T', 'C', 'D', 'B', 'D', 'B', '1'};
+const char             kBtcDbMagicV2[8] = {'B', 'T', 'C', 'D', 'B', 'D', 'B', '2'};
+constexpr unsigned int kMaxOccupyNum    = 100000;   // reject corrupted files
+constexpr unsigned int kMaxBtcPerFrame  = 1000000;  // reject corrupted files
+constexpr unsigned int kMaxPlaneNum     = 1000000;  // reject corrupted files
 
 void save_binary_descriptor(std::ofstream &out, const BinaryDescriptor &binary) {
     out.write(reinterpret_cast<const char *>(binary.location_.data()), 3 * sizeof(double));
@@ -702,14 +708,56 @@ void save_btc(std::ofstream &out, const BTC &single_std) {
 bool load_btc(std::ifstream &in, unsigned short frame_id, BTC &single_std) {
     in.read(reinterpret_cast<char *>(single_std.triangle_.data()), 3 * sizeof(double));
     in.read(reinterpret_cast<char *>(single_std.center_.data()), 3 * sizeof(double));
-    if (!in || !load_binary_descriptor(in, single_std.binary_A_) ||
-        !load_binary_descriptor(in, single_std.binary_B_) || !load_binary_descriptor(in, single_std.binary_C_)) {
+    if (!in || !load_binary_descriptor(in, single_std.binary_A_) || !load_binary_descriptor(in, single_std.binary_B_) ||
+        !load_binary_descriptor(in, single_std.binary_C_)) {
         return false;
     }
     single_std.frame_number_ = frame_id;
     // angle_ is computed from uninitialized normals in generate_btc and is never
     // read anywhere, so it is not stored and restored as zero
     single_std.angle_.setZero();
+    return true;
+}
+
+void save_plane_cloud(std::ofstream &out, const pcl::PointCloud<pcl::PointXYZINormal> &plane_cloud) {
+    const unsigned int plane_num = static_cast<unsigned int>(plane_cloud.size());
+    out.write(reinterpret_cast<const char *>(&plane_num), sizeof(plane_num));
+    for (const auto &plane_point : plane_cloud.points) {
+        // curvature is not used by the verification, only position and normal are
+        const float values[6] = {plane_point.x,
+                                 plane_point.y,
+                                 plane_point.z,
+                                 plane_point.normal_x,
+                                 plane_point.normal_y,
+                                 plane_point.normal_z};
+        out.write(reinterpret_cast<const char *>(values), sizeof(values));
+    }
+}
+
+bool load_plane_cloud(std::ifstream &in, pcl::PointCloud<pcl::PointXYZINormal> &plane_cloud) {
+    unsigned int plane_num = 0;
+    in.read(reinterpret_cast<char *>(&plane_num), sizeof(plane_num));
+    if (!in || plane_num > kMaxPlaneNum) {
+        return false;
+    }
+    plane_cloud.clear();
+    plane_cloud.reserve(plane_num);
+    for (unsigned int i = 0; i < plane_num; ++i) {
+        float values[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        in.read(reinterpret_cast<char *>(values), sizeof(values));
+        if (!in) {
+            return false;
+        }
+        pcl::PointXYZINormal plane_point;
+        plane_point.x         = values[0];
+        plane_point.y         = values[1];
+        plane_point.z         = values[2];
+        plane_point.normal_x  = values[3];
+        plane_point.normal_y  = values[4];
+        plane_point.normal_z  = values[5];
+        plane_point.curvature = 0.0f;
+        plane_cloud.push_back(plane_point);
+    }
     return true;
 }
 }  // namespace
@@ -723,21 +771,57 @@ bool BtcDescManager::SaveBtcDatabase(const std::string &file) {
         }
     }
 
+    // frame_number_ doubles as the index of plane_cloud_vec_, so the frame count
+    // has to cover both the descriptors and the plane clouds
+    unsigned int frame_num = static_cast<unsigned int>(plane_cloud_vec_.size());
+    if (!frame_map.empty()) {
+        frame_num = std::max(frame_num, static_cast<unsigned int>(frame_map.rbegin()->first) + 1);
+    }
+    // BTC stores the frame number as an unsigned short
+    if (frame_num > 0xFFFFu) {
+        ROS_ERROR_STREAM("Too many frames for a descriptor database:" << frame_num);
+        return false;
+    }
+
     std::ofstream out(file, std::ios::binary | std::ios::trunc);
     if (!out.is_open()) {
         ROS_ERROR_STREAM("Can not open descriptor database for writing:" << file);
         return false;
     }
-    out.write(kBtcDbMagic, sizeof(kBtcDbMagic));
-    const unsigned int frame_num = static_cast<unsigned int>(frame_map.size());
-    out.write(reinterpret_cast<const char *>(&frame_num), sizeof(frame_num));
-    for (const auto &frame_pair : frame_map) {
-        const unsigned short frame_id = frame_pair.first;
-        const unsigned int   btc_num  = static_cast<unsigned int>(frame_pair.second.size());
-        out.write(reinterpret_cast<const char *>(&frame_id), sizeof(frame_id));
-        out.write(reinterpret_cast<const char *>(&btc_num), sizeof(btc_num));
-        for (const auto &single_std : frame_pair.second) {
-            save_btc(out, single_std);
+    if (plane_cloud_vec_.empty()) {
+        // without plane clouds only the legacy descriptor format can be written
+        out.write(kBtcDbMagicV1, sizeof(kBtcDbMagicV1));
+        const unsigned int desc_frame_num = static_cast<unsigned int>(frame_map.size());
+        out.write(reinterpret_cast<const char *>(&desc_frame_num), sizeof(desc_frame_num));
+        for (const auto &frame_pair : frame_map) {
+            const unsigned short frame_id = frame_pair.first;
+            const unsigned int   btc_num  = static_cast<unsigned int>(frame_pair.second.size());
+            out.write(reinterpret_cast<const char *>(&frame_id), sizeof(frame_id));
+            out.write(reinterpret_cast<const char *>(&btc_num), sizeof(btc_num));
+            for (const auto &single_std : frame_pair.second) {
+                save_btc(out, single_std);
+            }
+        }
+    } else {
+        out.write(kBtcDbMagicV2, sizeof(kBtcDbMagicV2));
+        out.write(reinterpret_cast<const char *>(&frame_num), sizeof(frame_num));
+        for (unsigned int i = 0; i < frame_num; ++i) {
+            const unsigned short frame_id = static_cast<unsigned short>(i);
+            out.write(reinterpret_cast<const char *>(&frame_id), sizeof(frame_id));
+            if (frame_id < plane_cloud_vec_.size()) {
+                save_plane_cloud(out, *plane_cloud_vec_[frame_id]);
+            } else {
+                save_plane_cloud(out, pcl::PointCloud<pcl::PointXYZINormal>());
+            }
+            const auto         frame_iter = frame_map.find(frame_id);
+            const unsigned int btc_num =
+                frame_iter == frame_map.end() ? 0 : static_cast<unsigned int>(frame_iter->second.size());
+            out.write(reinterpret_cast<const char *>(&btc_num), sizeof(btc_num));
+            if (frame_iter != frame_map.end()) {
+                for (const auto &single_std : frame_iter->second) {
+                    save_btc(out, single_std);
+                }
+            }
         }
     }
     out.close();
@@ -754,9 +838,10 @@ bool BtcDescManager::LoadBtcDatabase(const std::string &file) {
         ROS_ERROR_STREAM("Can not open descriptor database:" << file);
         return false;
     }
-    char magic[sizeof(kBtcDbMagic)];
+    char magic[8] = {0};
     in.read(magic, sizeof(magic));
-    if (!in || std::memcmp(magic, kBtcDbMagic, sizeof(kBtcDbMagic)) != 0) {
+    const bool with_plane = std::memcmp(magic, kBtcDbMagicV2, sizeof(magic)) == 0;
+    if (!in || (!with_plane && std::memcmp(magic, kBtcDbMagicV1, sizeof(magic)) != 0)) {
         ROS_ERROR_STREAM("Descriptor database has a wrong format:" << file);
         return false;
     }
@@ -768,10 +853,28 @@ bool BtcDescManager::LoadBtcDatabase(const std::string &file) {
     }
 
     data_base_.clear();
+    plane_cloud_vec_.clear();
     for (unsigned int i = 0; i < frame_num; ++i) {
         unsigned short frame_id = 0;
         unsigned int   btc_num  = 0;
         in.read(reinterpret_cast<char *>(&frame_id), sizeof(frame_id));
+        if (!in) {
+            ROS_ERROR_STREAM("Descriptor database stops at frame " << i << ":" << file);
+            return false;
+        }
+        if (with_plane) {
+            // the frame id doubles as the index into plane_cloud_vec_
+            if (frame_id != i) {
+                ROS_ERROR_STREAM("Frame id " << frame_id << " does not match its order " << i << ":" << file);
+                return false;
+            }
+            pcl::PointCloud<pcl::PointXYZINormal>::Ptr plane_cloud(new pcl::PointCloud<pcl::PointXYZINormal>);
+            if (!load_plane_cloud(in, *plane_cloud)) {
+                ROS_ERROR_STREAM("Failed to load plane cloud of frame " << frame_id << ":" << file);
+                return false;
+            }
+            plane_cloud_vec_.push_back(plane_cloud);
+        }
         in.read(reinterpret_cast<char *>(&btc_num), sizeof(btc_num));
         if (!in) {
             ROS_ERROR_STREAM("Descriptor database stops at frame " << i << ":" << file);

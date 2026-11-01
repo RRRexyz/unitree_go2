@@ -43,15 +43,28 @@ include_directories(
 add_library(utils_lib src/utils.cpp)
 
 
-add_executable(btc_desc_node 
-    app/loop_detection.cpp 
+add_executable(btc_desc_get_node
+    app/btc_desc_get.cpp
     src/btc.cpp
 )
-target_link_libraries(btc_desc_node
-    ${catkin_LIBRARIES} 
-    ${PCL_LIBRARIES} 
-    ${OpenCV_LIBS} 
-    ${CERES_LIBRARIES} 
+target_link_libraries(btc_desc_get_node
+    ${catkin_LIBRARIES}
+    ${PCL_LIBRARIES}
+    ${OpenCV_LIBS}
+    ${CERES_LIBRARIES}
+    tbb
+    utils_lib
+)
+
+add_executable(btc_desc_query_node
+    app/btc_desc_query.cpp
+    src/btc.cpp
+)
+target_link_libraries(btc_desc_query_node
+    ${catkin_LIBRARIES}
+    ${PCL_LIBRARIES}
+    ${OpenCV_LIBS}
+    ${CERES_LIBRARIES}
     tbb
     utils_lib
 )
