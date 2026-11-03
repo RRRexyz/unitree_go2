@@ -1,8 +1,7 @@
-# ros
-.catkin_tools/
+# ros 2 / colcon
 build/
-devel/
-logs/
+install/
+log/
 output.log
 
 # c++ project

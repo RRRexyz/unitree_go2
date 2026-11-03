@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cstring>
 
+#include <ceres/version.h>
+#include <rclcpp/rclcpp.hpp>
+
 // Ceres >= 2.1 replaced LocalParameterization with Manifold.
 // Keep the code buildable against both the old (e.g. 1.14) and new APIs.
 #if CERES_VERSION_MAJOR > 2 || (CERES_VERSION_MAJOR == 2 && CERES_VERSION_MINOR >= 1)
@@ -10,6 +13,14 @@
 #else
 #define BTC_CERES_HAS_MANIFOLD 0
 #endif
+
+namespace {
+// 这些库函数拿不到节点句柄，统一用一个包级 logger，日志名固定为 btc_desc。
+rclcpp::Logger &btc_logger() {
+    static rclcpp::Logger logger = rclcpp::get_logger("btc_desc");
+    return logger;
+}
+}  // namespace
 
 void load_config_setting(std::string &config_file, ConfigSetting &config_setting) {
     cv::FileStorage fSettings(config_file, cv::FileStorage::READ);
@@ -168,265 +179,6 @@ void OctoTree::init_plane() {
     }
 }
 
-void publish_binary(const std::vector<BinaryDescriptor> &binary_list,
-                    const Eigen::Vector3d &              text_color,
-                    const std::string &                  text_ns,
-                    const ros::Publisher &               text_publisher) {
-    visualization_msgs::MarkerArray text_array;
-    visualization_msgs::Marker      text;
-    text.type               = visualization_msgs::Marker::TEXT_VIEW_FACING;
-    text.action             = visualization_msgs::Marker::ADD;
-    text.ns                 = text_ns;
-    text.color.a            = 0.8;  // Don't forget to set the alpha!
-    text.scale.z            = 0.08;
-    text.pose.orientation.w = 1.0;
-    text.header.frame_id    = "camera_init";
-    for (size_t i = 0; i < binary_list.size(); i++) {
-        text.pose.position.x = binary_list[i].location_[0];
-        text.pose.position.y = binary_list[i].location_[1];
-        text.pose.position.z = binary_list[i].location_[2];
-        std::ostringstream str;
-        str << std::to_string((int)(binary_list[i].summary_));
-        text.text    = str.str();
-        text.scale.x = 0.5;
-        text.scale.y = 0.5;
-        text.scale.z = 0.5;
-        text.color.r = text_color[0];
-        text.color.g = text_color[1];
-        text.color.b = text_color[2];
-        text.color.a = 1;
-        text.id++;
-        text_array.markers.push_back(text);
-    }
-    for (int i = 1; i < 100; i++) {
-        text.color.a = 0;
-        text.id++;
-        text_array.markers.push_back(text);
-    }
-    text_publisher.publish(text_array);
-    return;
-}
-
-void publish_std_list(const std::vector<BTC> &btc_list, const ros::Publisher &std_publisher) {
-    // publish descriptor
-    visualization_msgs::MarkerArray ma_line;
-    visualization_msgs::Marker      m_line;
-    m_line.type   = visualization_msgs::Marker::LINE_LIST;
-    m_line.action = visualization_msgs::Marker::ADD;
-    m_line.ns     = "std";
-    // Don't forget to set the alpha!
-    m_line.scale.x            = 0.5;
-    m_line.pose.orientation.w = 1.0;
-    m_line.header.frame_id    = "camera_init";
-    m_line.id                 = 0;
-    m_line.points.clear();
-    m_line.color.r = 0;
-    m_line.color.g = 1;
-    m_line.color.b = 0;
-    m_line.color.a = 1;
-    for (auto var : btc_list) {
-        geometry_msgs::Point p;
-        p.x = var.binary_A_.location_[0];
-        p.y = var.binary_A_.location_[1];
-        p.z = var.binary_A_.location_[2];
-        m_line.points.push_back(p);
-        p.x = var.binary_B_.location_[0];
-        p.y = var.binary_B_.location_[1];
-        p.z = var.binary_B_.location_[2];
-        m_line.points.push_back(p);
-        ma_line.markers.push_back(m_line);
-        m_line.id++;
-        m_line.points.clear();
-        p.x = var.binary_C_.location_[0];
-        p.y = var.binary_C_.location_[1];
-        p.z = var.binary_C_.location_[2];
-        m_line.points.push_back(p);
-        p.x = var.binary_B_.location_[0];
-        p.y = var.binary_B_.location_[1];
-        p.z = var.binary_B_.location_[2];
-        m_line.points.push_back(p);
-        ma_line.markers.push_back(m_line);
-        m_line.id++;
-        m_line.points.clear();
-        p.x = var.binary_C_.location_[0];
-        p.y = var.binary_C_.location_[1];
-        p.z = var.binary_C_.location_[2];
-        m_line.points.push_back(p);
-        p.x = var.binary_A_.location_[0];
-        p.y = var.binary_A_.location_[1];
-        p.z = var.binary_A_.location_[2];
-        m_line.points.push_back(p);
-        ma_line.markers.push_back(m_line);
-        m_line.id++;
-        m_line.points.clear();
-    }
-    for (int j = 0; j < 1000 * 3; j++) {
-        m_line.color.a = 0.00;
-        ma_line.markers.push_back(m_line);
-        m_line.id++;
-    }
-    std_publisher.publish(ma_line);
-    m_line.id = 0;
-    ma_line.markers.clear();
-}
-
-void publish_std(const std::vector<std::pair<BTC, BTC>> &match_std_list,
-                 const Eigen::Matrix4d &                 transform1,
-                 const Eigen::Matrix4d &                 transform2,
-                 const ros::Publisher &                  std_publisher) {
-    // publish descriptor
-    // bool transform_enable = true;
-    visualization_msgs::MarkerArray ma_line;
-    visualization_msgs::Marker      m_line;
-    m_line.type   = visualization_msgs::Marker::LINE_LIST;
-    m_line.action = visualization_msgs::Marker::ADD;
-    m_line.ns     = "lines";
-    // Don't forget to set the alpha!
-    m_line.scale.x            = 0.25;
-    m_line.pose.orientation.w = 1.0;
-    m_line.header.frame_id    = "camera_init";
-    m_line.id                 = 0;
-    int max_pub_cnt           = 1;
-    for (auto var : match_std_list) {
-        if (max_pub_cnt > 100) {
-            break;
-        }
-        max_pub_cnt++;
-        m_line.color.a = 0.8;
-        m_line.points.clear();
-        // m_line.color.r = 0 / 255;
-        // m_line.color.g = 233.0 / 255;
-        // m_line.color.b = 0 / 255;
-        m_line.color.r = 252.0 / 255;
-        m_line.color.g = 233.0 / 255;
-        m_line.color.b = 79.0 / 255;
-        geometry_msgs::Point p;
-        Eigen::Vector3d      t_p;
-        t_p = var.second.binary_A_.location_;
-        t_p = transform2.block<3, 3>(0, 0) * t_p + transform2.block<3, 1>(0, 3);
-        p.x = t_p[0];
-        p.y = t_p[1];
-        p.z = t_p[2];
-        m_line.points.push_back(p);
-
-        t_p = var.second.binary_B_.location_;
-        t_p = transform2.block<3, 3>(0, 0) * t_p + transform2.block<3, 1>(0, 3);
-        p.x = t_p[0];
-        p.y = t_p[1];
-        p.z = t_p[2];
-        m_line.points.push_back(p);
-        ma_line.markers.push_back(m_line);
-        m_line.id++;
-        m_line.points.clear();
-
-        t_p = var.second.binary_C_.location_;
-        t_p = transform2.block<3, 3>(0, 0) * t_p + transform2.block<3, 1>(0, 3);
-        p.x = t_p[0];
-        p.y = t_p[1];
-        p.z = t_p[2];
-        m_line.points.push_back(p);
-
-        t_p = var.second.binary_B_.location_;
-        t_p = transform2.block<3, 3>(0, 0) * t_p + transform2.block<3, 1>(0, 3);
-        p.x = t_p[0];
-        p.y = t_p[1];
-        p.z = t_p[2];
-        m_line.points.push_back(p);
-        ma_line.markers.push_back(m_line);
-        m_line.id++;
-        m_line.points.clear();
-
-        t_p = var.second.binary_C_.location_;
-        t_p = transform2.block<3, 3>(0, 0) * t_p + transform2.block<3, 1>(0, 3);
-        p.x = t_p[0];
-        p.y = t_p[1];
-        p.z = t_p[2];
-        m_line.points.push_back(p);
-
-        t_p = var.second.binary_A_.location_;
-        t_p = transform2.block<3, 3>(0, 0) * t_p + transform2.block<3, 1>(0, 3);
-        p.x = t_p[0];
-        p.y = t_p[1];
-        p.z = t_p[2];
-        m_line.points.push_back(p);
-        ma_line.markers.push_back(m_line);
-        m_line.id++;
-        m_line.points.clear();
-        // another
-        m_line.points.clear();
-        // 252; 233; 79
-
-        m_line.color.r = 1;
-        m_line.color.g = 1;
-        m_line.color.b = 1;
-        // m_line.color.r = 252.0 / 255;
-        // m_line.color.g = 233.0 / 255;
-        // m_line.color.b = 79.0 / 255;
-        t_p = var.first.binary_A_.location_;
-        t_p = transform1.block<3, 3>(0, 0) * t_p + transform1.block<3, 1>(0, 3);
-        p.x = t_p[0];
-        p.y = t_p[1];
-        p.z = t_p[2];
-        m_line.points.push_back(p);
-
-        t_p = var.first.binary_B_.location_;
-        t_p = transform1.block<3, 3>(0, 0) * t_p + transform1.block<3, 1>(0, 3);
-        p.x = t_p[0];
-        p.y = t_p[1];
-        p.z = t_p[2];
-        m_line.points.push_back(p);
-        ma_line.markers.push_back(m_line);
-        m_line.id++;
-        m_line.points.clear();
-
-        t_p = var.first.binary_C_.location_;
-        t_p = transform1.block<3, 3>(0, 0) * t_p + transform1.block<3, 1>(0, 3);
-        p.x = t_p[0];
-        p.y = t_p[1];
-        p.z = t_p[2];
-        m_line.points.push_back(p);
-        t_p = var.first.binary_B_.location_;
-        t_p = transform1.block<3, 3>(0, 0) * t_p + transform1.block<3, 1>(0, 3);
-        p.x = t_p[0];
-        p.y = t_p[1];
-        p.z = t_p[2];
-        m_line.points.push_back(p);
-        ma_line.markers.push_back(m_line);
-        m_line.id++;
-        m_line.points.clear();
-
-        t_p = var.first.binary_C_.location_;
-        t_p = transform1.block<3, 3>(0, 0) * t_p + transform1.block<3, 1>(0, 3);
-        p.x = t_p[0];
-        p.y = t_p[1];
-        p.z = t_p[2];
-        m_line.points.push_back(p);
-        t_p = var.first.binary_A_.location_;
-        t_p = transform1.block<3, 3>(0, 0) * t_p + transform1.block<3, 1>(0, 3);
-        p.x = t_p[0];
-        p.y = t_p[1];
-        p.z = t_p[2];
-        m_line.points.push_back(p);
-        ma_line.markers.push_back(m_line);
-        m_line.id++;
-        m_line.points.clear();
-        // debug
-        // std_publisher.publish(ma_line);
-        // std::cout << "var first: " << var.first.triangle_.transpose()
-        //           << " , var second: " << var.second.triangle_.transpose()
-        //           << std::endl;
-        // getchar();
-    }
-    for (int j = 0; j < 100 * 6; j++) {
-        m_line.color.a = 0.00;
-        ma_line.markers.push_back(m_line);
-        m_line.id++;
-    }
-    std_publisher.publish(ma_line);
-    m_line.id = 0;
-    ma_line.markers.clear();
-}
-
 double calc_triangle_dis(const std::vector<std::pair<BTC, BTC>> &match_std_list) {
     double mean_triangle_dis = 0;
     for (auto var : match_std_list) {
@@ -454,67 +206,6 @@ double calc_binary_similaity(const std::vector<std::pair<BTC, BTC>> &match_std_l
         mean_binary_similarity = -1;
     }
     return mean_binary_similarity;
-}
-
-void CalcQuation(const Eigen::Vector3d &vec, const int axis, geometry_msgs::Quaternion &q) {
-    Eigen::Vector3d x_body = vec;
-    Eigen::Vector3d y_body(1, 1, 0);
-    if (x_body(2) != 0) {
-        y_body(2) = -(y_body(0) * x_body(0) + y_body(1) * x_body(1)) / x_body(2);
-    } else {
-        if (x_body(1) != 0) {
-            y_body(1) = -(y_body(0) * x_body(0)) / x_body(1);
-        } else {
-            y_body(0) = 0;
-        }
-    }
-    y_body.normalize();
-    Eigen::Vector3d z_body = x_body.cross(y_body);
-    Eigen::Matrix3d rot;
-
-    rot << x_body(0), x_body(1), x_body(2), y_body(0), y_body(1), y_body(2), z_body(0), z_body(1), z_body(2);
-    Eigen::Matrix3d rotation = rot.transpose();
-    if (axis == 2) {
-        Eigen::Matrix3d rot_inc;
-        rot_inc << 0, 0, 1, 0, 1, 0, -1, 0, 0;
-        rotation = rotation * rot_inc;
-    }
-    Eigen::Quaterniond eq(rotation);
-    q.w = eq.w();
-    q.x = eq.x();
-    q.y = eq.y();
-    q.z = eq.z();
-}
-
-void pubPlane(const ros::Publisher &     plane_pub,
-              const std::string          plane_ns,
-              const int                  plane_id,
-              const pcl::PointXYZINormal normal_p,
-              const float                radius,
-              const Eigen::Vector3d      rgb) {
-    visualization_msgs::Marker plane;
-    plane.header.frame_id = "camera_init";
-    plane.header.stamp    = ros::Time();
-    plane.ns              = plane_ns;
-    plane.id              = plane_id;
-    plane.type            = visualization_msgs::Marker::CUBE;
-    plane.action          = visualization_msgs::Marker::ADD;
-    plane.pose.position.x = normal_p.x;
-    plane.pose.position.y = normal_p.y;
-    plane.pose.position.z = normal_p.z;
-    geometry_msgs::Quaternion q;
-    Eigen::Vector3d           normal_vec(normal_p.normal_x, normal_p.normal_y, normal_p.normal_z);
-    CalcQuation(normal_vec, 2, q);
-    plane.pose.orientation = q;
-    plane.scale.x          = 3.0 * radius;
-    plane.scale.y          = 3.0 * radius;
-    plane.scale.z          = 0.1;
-    plane.color.a          = 0.8;  // 0.8
-    plane.color.r          = fabs(rgb(0));
-    plane.color.g          = fabs(rgb(1));
-    plane.color.b          = fabs(rgb(2));
-    plane.lifetime         = ros::Duration();
-    plane_pub.publish(plane);
 }
 
 void BtcDescManager::GenerateBtcDescs(const pcl::PointCloud<pcl::PointXYZI>::Ptr &input_cloud,
@@ -570,7 +261,7 @@ void BtcDescManager::SearchLoop(const std::vector<BTC> &                     btc
                                 std::pair<Eigen::Vector3d, Eigen::Matrix3d> &loop_transform,
                                 std::vector<std::pair<BTC, BTC>> &           loop_std_pair) {
     if (btcs_vec.size() == 0) {
-        ROS_ERROR_STREAM("No STDescs!");
+        RCLCPP_ERROR_STREAM(btc_logger(), "No STDescs!");
         loop_result = std::pair<int, double>(-1, 0);
         return;
     }
@@ -779,13 +470,13 @@ bool BtcDescManager::SaveBtcDatabase(const std::string &file) {
     }
     // BTC stores the frame number as an unsigned short
     if (frame_num > 0xFFFFu) {
-        ROS_ERROR_STREAM("Too many frames for a descriptor database:" << frame_num);
+        RCLCPP_ERROR_STREAM(btc_logger(), "Too many frames for a descriptor database:" << frame_num);
         return false;
     }
 
     std::ofstream out(file, std::ios::binary | std::ios::trunc);
     if (!out.is_open()) {
-        ROS_ERROR_STREAM("Can not open descriptor database for writing:" << file);
+        RCLCPP_ERROR_STREAM(btc_logger(), "Can not open descriptor database for writing:" << file);
         return false;
     }
     if (plane_cloud_vec_.empty()) {
@@ -826,7 +517,7 @@ bool BtcDescManager::SaveBtcDatabase(const std::string &file) {
     }
     out.close();
     if (!out) {
-        ROS_ERROR_STREAM("Failed to write descriptor database:" << file);
+        RCLCPP_ERROR_STREAM(btc_logger(), "Failed to write descriptor database:" << file);
         return false;
     }
     return true;
@@ -835,20 +526,20 @@ bool BtcDescManager::SaveBtcDatabase(const std::string &file) {
 bool BtcDescManager::LoadBtcDatabase(const std::string &file) {
     std::ifstream in(file, std::ios::binary);
     if (!in.is_open()) {
-        ROS_ERROR_STREAM("Can not open descriptor database:" << file);
+        RCLCPP_ERROR_STREAM(btc_logger(), "Can not open descriptor database:" << file);
         return false;
     }
     char magic[8] = {0};
     in.read(magic, sizeof(magic));
     const bool with_plane = std::memcmp(magic, kBtcDbMagicV2, sizeof(magic)) == 0;
     if (!in || (!with_plane && std::memcmp(magic, kBtcDbMagicV1, sizeof(magic)) != 0)) {
-        ROS_ERROR_STREAM("Descriptor database has a wrong format:" << file);
+        RCLCPP_ERROR_STREAM(btc_logger(), "Descriptor database has a wrong format:" << file);
         return false;
     }
     unsigned int frame_num = 0;
     in.read(reinterpret_cast<char *>(&frame_num), sizeof(frame_num));
     if (!in) {
-        ROS_ERROR_STREAM("Descriptor database is truncated:" << file);
+        RCLCPP_ERROR_STREAM(btc_logger(), "Descriptor database is truncated:" << file);
         return false;
     }
 
@@ -859,35 +550,35 @@ bool BtcDescManager::LoadBtcDatabase(const std::string &file) {
         unsigned int   btc_num  = 0;
         in.read(reinterpret_cast<char *>(&frame_id), sizeof(frame_id));
         if (!in) {
-            ROS_ERROR_STREAM("Descriptor database stops at frame " << i << ":" << file);
+            RCLCPP_ERROR_STREAM(btc_logger(), "Descriptor database stops at frame " << i << ":" << file);
             return false;
         }
         if (with_plane) {
             // the frame id doubles as the index into plane_cloud_vec_
             if (frame_id != i) {
-                ROS_ERROR_STREAM("Frame id " << frame_id << " does not match its order " << i << ":" << file);
+                RCLCPP_ERROR_STREAM(btc_logger(), "Frame id " << frame_id << " does not match its order " << i << ":" << file);
                 return false;
             }
             pcl::PointCloud<pcl::PointXYZINormal>::Ptr plane_cloud(new pcl::PointCloud<pcl::PointXYZINormal>);
             if (!load_plane_cloud(in, *plane_cloud)) {
-                ROS_ERROR_STREAM("Failed to load plane cloud of frame " << frame_id << ":" << file);
+                RCLCPP_ERROR_STREAM(btc_logger(), "Failed to load plane cloud of frame " << frame_id << ":" << file);
                 return false;
             }
             plane_cloud_vec_.push_back(plane_cloud);
         }
         in.read(reinterpret_cast<char *>(&btc_num), sizeof(btc_num));
         if (!in) {
-            ROS_ERROR_STREAM("Descriptor database stops at frame " << i << ":" << file);
+            RCLCPP_ERROR_STREAM(btc_logger(), "Descriptor database stops at frame " << i << ":" << file);
             return false;
         }
         if (btc_num > kMaxBtcPerFrame) {
-            ROS_ERROR_STREAM("Descriptor number of frame " << frame_id << " is invalid:" << file);
+            RCLCPP_ERROR_STREAM(btc_logger(), "Descriptor number of frame " << frame_id << " is invalid:" << file);
             return false;
         }
         std::vector<BTC> btcs_vec(btc_num);
         for (unsigned int j = 0; j < btc_num; ++j) {
             if (!load_btc(in, frame_id, btcs_vec[j])) {
-                ROS_ERROR_STREAM("Failed to load descriptor " << j << " of frame " << frame_id << ":" << file);
+                RCLCPP_ERROR_STREAM(btc_logger(), "Failed to load descriptor " << j << " of frame " << frame_id << ":" << file);
                 return false;
             }
         }

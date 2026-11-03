@@ -3,12 +3,15 @@
 #define UTILS_H
 #include <pcl/common/io.h>
 #include <pcl/kdtree/kdtree_flann.h>
-#include <ros/ros.h>
 
 #include <Eigen/Core>
 #include <Eigen/Dense>
+#include <chrono>
 #include <fstream>
+#include <sstream>
 #include <string>
+#include <utility>
+#include <vector>
 
 void load_pose_with_time(const std::string &                                       pose_file,
                          std::vector<std::pair<Eigen::Vector3d, Eigen::Matrix3d>> &pose_list,

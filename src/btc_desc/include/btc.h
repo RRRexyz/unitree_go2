@@ -2,14 +2,9 @@
 #define BTC_H
 #include <ceres/ceres.h>
 #include <ceres/rotation.h>
-#include <cv_bridge/cv_bridge.h>
 #include <pcl/common/io.h>
 #include <pcl/kdtree/kdtree_flann.h>
-#include <ros/publisher.h>
-#include <ros/ros.h>
 #include <stdio.h>
-#include <visualization_msgs/Marker.h>
-#include <visualization_msgs/MarkerArray.h>
 
 #include <Eigen/Core>
 #include <Eigen/Dense>
@@ -211,30 +206,9 @@ double binary_similarity(const BinaryDescriptor &b1, const BinaryDescriptor &b2)
 bool binary_greater_sort(BinaryDescriptor a, BinaryDescriptor b);
 bool plane_greater_sort(std::shared_ptr<Plane> plane1, std::shared_ptr<Plane> plane2);
 
-void publish_std(const std::vector<std::pair<BTC, BTC>> &match_std_list,
-                 const Eigen::Matrix4d &                 transform1,
-                 const Eigen::Matrix4d &                 transform2,
-                 const ros::Publisher &                  std_publisher);
-
-void publish_std_list(const std::vector<BTC> &btc_list, const ros::Publisher &std_publisher);
-
-void publish_binary(const std::vector<BinaryDescriptor> &binary_list,
-                    const Eigen::Vector3d &              text_color,
-                    const std::string &                  text_ns,
-                    const ros::Publisher &               text_publisher);
-
 double calc_triangle_dis(const std::vector<std::pair<BTC, BTC>> &match_std_list);
 
 double calc_binary_similaity(const std::vector<std::pair<BTC, BTC>> &match_std_list);
-
-void CalcQuation(const Eigen::Vector3d &vec, const int axis, geometry_msgs::Quaternion &q);
-
-void pubPlane(const ros::Publisher &     plane_pub,
-              const std::string          plane_ns,
-              const int                  plane_id,
-              const pcl::PointXYZINormal normal_p,
-              const float                radius,
-              const Eigen::Vector3d      rgb);
 
 struct PlaneSolver {
     PlaneSolver(Eigen::Vector3d curr_point_,

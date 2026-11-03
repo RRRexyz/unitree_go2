@@ -1,4 +1,4 @@
-#include <ros/ros.h>
+#include <rclcpp/rclcpp.hpp>
 
 #include <cmath>
 #include <fstream>
@@ -21,17 +21,17 @@ int main(int argc, char **argv) {
     setlocale(LC_ALL, "");
     setlocale(LC_NUMERIC, "C");
     // 初始化节点
-    ros::init(argc, argv, "btc_desc_query");
-    ROS_INFO("BTC描述子回环查询节点启动！");
-    ros::NodeHandle nh;
+    rclcpp::init(argc, argv);
+    auto node = rclcpp::Node::make_shared("btc_desc_query");
+    RCLCPP_INFO(node->get_logger(), "BTC描述子回环查询节点启动！");
 
-    // 读取rosparam
-    auto setting_path    = nh.param<std::string>("setting_path", "");
-    auto btc_db_file     = nh.param<std::string>("btc_db_file", "");
-    auto query_pcds_dir  = nh.param<std::string>("query_pcds_dir", "");
-    auto query_pose_file = nh.param<std::string>("query_pose_file", "");
+    // 读取节点参数
+    auto setting_path    = node->declare_parameter<std::string>("setting_path", "");
+    auto btc_db_file     = node->declare_parameter<std::string>("btc_db_file", "");
+    auto query_pcds_dir  = node->declare_parameter<std::string>("query_pcds_dir", "");
+    auto query_pose_file = node->declare_parameter<std::string>("query_pose_file", "");
     // 回环结果的落盘路径，留空时默认放在查询位姿文件所在目录下
-    auto output_csv = nh.param<std::string>("output_csv", "");
+    auto output_csv = node->declare_parameter<std::string>("output_csv", "");
     if (output_csv.empty()) {
         const auto split_pos = query_pose_file.find_last_of('/');
         const auto csv_dir =
@@ -42,15 +42,17 @@ int main(int argc, char **argv) {
     // 读取描述子检索与平面校验的参数
     ConfigSetting config;
     load_config_setting(setting_path, config);
-    ROS_INFO_STREAM("算法参数文件 " << setting_path << " 读取成功");
+    RCLCPP_INFO_STREAM(node->get_logger(), "算法参数文件 " << setting_path << " 读取成功");
 
     // 读取查询序列的位姿，查询帧的点云用它变换到世界系
     std::vector<std::pair<Eigen::Vector3d, Eigen::Matrix3d>> pose_list;
     std::vector<double>                                      time_list;
     load_evo_pose_with_time(query_pose_file, pose_list, time_list);
-    ROS_INFO_STREAM("成功加载查询位姿文件：" << query_pose_file << " 共有 " << pose_list.size() << " 帧");
+    RCLCPP_INFO_STREAM(node->get_logger(), "成功加载查询位姿文件：" << query_pose_file << " 共有 " << pose_list.size()
+                                                                    << " 帧");
     if (pose_list.empty()) {
-        ROS_ERROR("查询位姿文件为空，无法查询");
+        RCLCPP_ERROR(node->get_logger(), "查询位姿文件为空，无法查询");
+        rclcpp::shutdown();
         return 1;
     }
 
@@ -59,31 +61,37 @@ int main(int argc, char **argv) {
     btc_manager->print_debug_info_ = false;
     const auto load_begin          = Clock::now();
     if (!btc_manager->LoadBtcDatabase(btc_db_file)) {
-        ROS_ERROR_STREAM("描述子数据库加载失败：" << btc_db_file);
+        RCLCPP_ERROR_STREAM(node->get_logger(), "描述子数据库加载失败：" << btc_db_file);
+        rclcpp::shutdown();
         return 1;
     }
     const std::size_t db_frame_num = btc_manager->plane_cloud_vec_.size();
-    ROS_INFO_STREAM("已加载描述子数据库：" << btc_db_file << "，共 " << db_frame_num << " 帧，耗时 "
-                                           << elapsed_ms(load_begin) << " ms");
+    RCLCPP_INFO_STREAM(node->get_logger(), "已加载描述子数据库：" << btc_db_file << "，共 " << db_frame_num << " 帧，耗时 "
+                                                                  << elapsed_ms(load_begin) << " ms");
     // 老格式的库只存描述子，没有平面点云就没法做几何校验，结果是不可信的
     if (db_frame_num == 0) {
-        ROS_ERROR("数据库里没有平面点云（老格式），做不了平面ICP校验，请用btc_desc_get节点加force_rebuild重建数据库");
+        RCLCPP_ERROR(node->get_logger(),
+                     "数据库里没有平面点云（老格式），做不了平面ICP校验，请用btc_desc_get节点加force_rebuild重建数据库");
+        rclcpp::shutdown();
         return 1;
     }
     if (db_frame_num > kMaxDbFrameNum) {
-        ROS_ERROR_STREAM("数据库帧数 " << db_frame_num << " 超过检索上限 " << kMaxDbFrameNum);
+        RCLCPP_ERROR_STREAM(node->get_logger(), "数据库帧数 " << db_frame_num << " 超过检索上限 " << kMaxDbFrameNum);
+        rclcpp::shutdown();
         return 1;
     }
     // 查询帧号接在库的最后一帧之后，搜索时靠帧号差过滤掉时间上太近的候选
     const int id0 = static_cast<int>(db_frame_num);
     if (static_cast<std::size_t>(id0) + pose_list.size() > 0xFFFFu) {
-        ROS_ERROR_STREAM("查询帧号超过描述子能记录的上限：" << id0 << " + " << pose_list.size());
+        RCLCPP_ERROR_STREAM(node->get_logger(), "查询帧号超过描述子能记录的上限：" << id0 << " + " << pose_list.size());
+        rclcpp::shutdown();
         return 1;
     }
 
     std::ofstream csv(output_csv, std::ios::trunc);
     if (!csv.is_open()) {
-        ROS_ERROR_STREAM("无法写入回环结果文件：" << output_csv);
+        RCLCPP_ERROR_STREAM(node->get_logger(), "无法写入回环结果文件：" << output_csv);
+        rclcpp::shutdown();
         return 1;
     }
     csv << "query_id,cand_id,score,tx,ty,tz,yaw" << std::endl;
@@ -101,12 +109,12 @@ int main(int argc, char **argv) {
 
     for (std::size_t query_id = 0; query_id < pose_list.size(); ++query_id) {
         // 收到退出信号时停止查询，已经写出的结果保留
-        if (!ros::ok()) {
-            ROS_WARN("收到退出信号，停止查询");
+        if (!rclcpp::ok()) {
+            RCLCPP_WARN(node->get_logger(), "收到退出信号，停止查询");
             break;
         }
         if (query_id % 100 == 0) {
-            ROS_INFO_STREAM("查询进度 " << query_id << "/" << pose_list.size());
+            RCLCPP_INFO_STREAM(node->get_logger(), "查询进度 " << query_id << "/" << pose_list.size());
         }
 
         // 1、读取查询帧点云：query_pcds_dir/000000.pcd ...
@@ -115,12 +123,12 @@ int main(int argc, char **argv) {
         const std::string pcd_file = ss.str();
         auto              cloud    = pcl::make_shared<pcl::PointCloud<pcl::PointXYZI>>();
         if (reader.read(pcd_file, *cloud) == -1) {
-            ROS_ERROR_STREAM("无法读取查询点云文件 " << pcd_file);
+            RCLCPP_ERROR_STREAM(node->get_logger(), "无法读取查询点云文件 " << pcd_file);
             ++read_fail_num;
             continue;
         }
         if (cloud->empty()) {
-            ROS_WARN_STREAM("查询点云为空，跳过帧 " << query_id << "：" << pcd_file);
+            RCLCPP_WARN_STREAM(node->get_logger(), "查询点云为空，跳过帧 " << query_id << "：" << pcd_file);
             ++empty_cloud_num;
             continue;
         }
@@ -140,7 +148,7 @@ int main(int argc, char **argv) {
         btcs_vec.clear();
         btc_manager->GenerateBtcDescs(cloud, id0 + static_cast<int>(query_id), btcs_vec);
         if (btcs_vec.empty()) {
-            ROS_WARN_STREAM("查询帧 " << query_id << " 没有提取到描述子，跳过");
+            RCLCPP_WARN_STREAM(node->get_logger(), "查询帧 " << query_id << " 没有提取到描述子，跳过");
             ++empty_std_num;
             continue;
         }
@@ -162,16 +170,17 @@ int main(int argc, char **argv) {
             const double tz  = loop_transform.first[2];
             const double yaw = std::atan2(loop_transform.second(1, 0), loop_transform.second(0, 0)) * kRadToDeg;
             ++hit_num;
-            ROS_INFO_STREAM("查询帧 " << query_id << " 命中候选帧 " << loop_result.first << "，得分 "
-                                      << loop_result.second << "，相对平移 [" << tx << ", " << ty << ", " << tz
-                                      << "]，航向差 " << yaw << " deg，耗时 " << query_ms << " ms");
+            RCLCPP_INFO_STREAM(node->get_logger(), "查询帧 " << query_id << " 命中候选帧 " << loop_result.first << "，得分 "
+                                                             << loop_result.second << "，相对平移 [" << tx << ", "
+                                                             << ty << ", " << tz << "]，航向差 " << yaw << " deg，耗时 "
+                                                             << query_ms << " ms");
             csv << query_id << "," << loop_result.first << "," << loop_result.second << "," << tx << "," << ty << ","
                 << tz << "," << yaw << "\n";
         }
     }
     csv.close();
 
-    // Ctrl-C后ros::ok()为false，rosconsole已经被关闭，所以这里用std::cout保证退出时也能看到结果
+    // 进程可能已经进入退出流程，这里用std::cout保证结果一定能打出来
     const double total_s = elapsed_ms(total_begin) / 1000.0;
     std::cout << "[Info] 回环查询结束：有效查询 " << valid_query_num << " 帧，命中 " << hit_num << " 帧，读取失败 "
               << read_fail_num << " 帧，点云为空 " << empty_cloud_num << " 帧，无描述子 " << empty_std_num << " 帧"
@@ -181,5 +190,6 @@ int main(int argc, char **argv) {
                   << std::endl;
     }
     std::cout << "[Info] 回环结果已写入：" << output_csv << std::endl;
+    rclcpp::shutdown();
     return 0;
 }

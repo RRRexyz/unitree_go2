@@ -1,18 +1,21 @@
-cmake_minimum_required(VERSION 3.0.2)
+cmake_minimum_required(VERSION 3.5)
 project(btc_desc)
 
-## Compile as C++17, supported in ROS Kinetic and newer
+## Compile as C++17（std::execution、pcl::make_shared 都需要它）
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_STANDARD 17)
-SET(CMAKE_BUILD_TYPE "Release")
-#SET(CMAKE_CXX_FLAGS_DEBUG "$ENV{CXXFLAGS} -O0 -Wall -g -ggdb")
-#SET(CMAKE_CXX_FLAGS_RELEASE "$ENV{CXXFLAGS} -O3 -Wall")
+
+# colcon 默认就按 Release 构建；这里只给「直接 cmake 配置且没指定 build type」兜底。
+# 不再无条件 SET(CMAKE_BUILD_TYPE Release)，否则 colcon --cmake-args -DCMAKE_BUILD_TYPE=Debug 会被覆盖。
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE "Release")
+endif()
 
 # 内存问题检测开关：默认关闭，不影响日常构建
-# 开启：catkin build btc_desc --cmake-args -DBTC_SANITIZER=address,undefined
-# 关闭：catkin build btc_desc --cmake-args -DBTC_SANITIZER=
+# 开启：colcon build --packages-select btc_desc --cmake-args -DBTC_SANITIZER=address,undefined
+# 关闭：colcon build --packages-select btc_desc --cmake-args -DBTC_SANITIZER=
 # 可选值：address / undefined / address,undefined / thread，其中 thread 与 address 互斥（TSan 要单独构建一次）
 set(BTC_SANITIZER "" CACHE STRING "Sanitizers for the btc_desc targets, empty means disabled")
 if(BTC_SANITIZER)
@@ -32,62 +35,65 @@ if(BTC_SANITIZER)
     string(REPLACE "-O3" "-O1" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
     string(REPLACE "-O2" "-O1" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
 endif()
-## Find catkin macros and libraries
-## if COMPONENTS list like find_package(catkin REQUIRED COMPONENTS xyz)
-## is used, also find other catkin packages
-find_package(catkin REQUIRED COMPONENTS
-    cv_bridge
-    pcl_conversions
-    pcl_ros
-    roscpp
-    sensor_msgs
-    std_msgs
-    tf_conversions
-)
 
-## System dependencies are found with CMake's conventions
-# find_package(Boost REQUIRED COMPONENTS system)
+## ROS2 依赖
+find_package(ament_cmake REQUIRED)
+find_package(rclcpp REQUIRED)
+
+## 系统依赖
+find_package(Eigen3 REQUIRED)
 find_package(PCL REQUIRED)
 find_package(OpenCV REQUIRED)
-find_package(Threads)
 find_package(Ceres REQUIRED)
 
-catkin_package(
-    CATKIN_DEPENDS roscpp rospy std_msgs
-)
-
-include_directories(
-    include
-    ${catkin_INCLUDE_DIRS}
+set(BTC_INCLUDE_DIRS
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${PCL_INCLUDE_DIRS}
     ${OpenCV_INCLUDE_DIRS}
+    ${CERES_INCLUDE_DIRS}
 )
 
-add_library(utils_lib src/utils.cpp)
-
+# utils.cpp 只用 Eigen / PCL，不依赖 rclcpp，单独编成库给两个节点共用
+add_library(utils_lib STATIC src/utils.cpp)
+target_include_directories(utils_lib PUBLIC ${BTC_INCLUDE_DIRS})
+target_link_libraries(utils_lib PUBLIC ${PCL_LIBRARIES} Eigen3::Eigen)
 
 add_executable(btc_desc_get_node
     app/btc_desc_get.cpp
     src/btc.cpp
 )
+target_include_directories(btc_desc_get_node PRIVATE ${BTC_INCLUDE_DIRS})
 target_link_libraries(btc_desc_get_node
-    ${catkin_LIBRARIES}
+    utils_lib
+    rclcpp::rclcpp
     ${PCL_LIBRARIES}
     ${OpenCV_LIBS}
     ${CERES_LIBRARIES}
     tbb
-    utils_lib
 )
 
 add_executable(btc_desc_query_node
     app/btc_desc_query.cpp
     src/btc.cpp
 )
+target_include_directories(btc_desc_query_node PRIVATE ${BTC_INCLUDE_DIRS})
 target_link_libraries(btc_desc_query_node
-    ${catkin_LIBRARIES}
+    utils_lib
+    rclcpp::rclcpp
     ${PCL_LIBRARIES}
     ${OpenCV_LIBS}
     ${CERES_LIBRARIES}
     tbb
-    utils_lib
 )
+
+# ROS2 的 ros2 run 只认 install 空间，必须把可执行文件装到 lib/<pkg> 下
+install(TARGETS btc_desc_get_node btc_desc_query_node
+    RUNTIME DESTINATION lib/${PROJECT_NAME}
+)
+
+# launch / config 装到 share/<pkg>，launch 里用 get_package_share_directory 定位
+install(DIRECTORY launch config
+    DESTINATION share/${PROJECT_NAME}
+)
+
+ament_package()

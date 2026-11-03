@@ -14,7 +14,7 @@ set -euo pipefail
 PKG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WS_DIR="$(cd "${PKG_DIR}/../.." && pwd)"
 SUPP_FILE="${PKG_DIR}/scripts/sanitizer.supp"
-BIN_DIR="${WS_DIR}/devel/lib/btc_desc"
+BIN_DIR="${WS_DIR}/install/btc_desc/lib/btc_desc"
 
 usage() {
     sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -22,11 +22,18 @@ usage() {
 }
 
 setup_ros() {
-    if [[ -z "${ROS_DISTRO:-}" && -f /opt/ros/noetic/setup.bash ]]; then
+    if [[ -z "${ROS_DISTRO:-}" && -f /opt/ros/foxy/setup.bash ]]; then
         # ROS 自带的 setup.bash 会引用未定义的变量，和 set -u 冲突，这里临时关掉
         set +u
         # shellcheck disable=SC1091
-        source /opt/ros/noetic/setup.bash
+        source /opt/ros/foxy/setup.bash
+        set -u
+    fi
+    # 运行节点前把工作空间的 install 也叠加进来（构建产物在 install/ 下）
+    if [[ -f "${WS_DIR}/install/setup.bash" ]]; then
+        set +u
+        # shellcheck disable=SC1091
+        source "${WS_DIR}/install/setup.bash"
         set -u
     fi
 }
@@ -37,12 +44,13 @@ build() {
     shift || true
     setup_ros
     cd "${WS_DIR}"
-    catkin build btc_desc --cmake-args -DBTC_SANITIZER="${sanitizer}"
+    colcon build --packages-select btc_desc --cmake-args -DBTC_SANITIZER="${sanitizer}"
 }
 
 run() {
     local node="${1-}"
     shift || true
+    setup_ros
     if [[ -z "${node}" || ! -x "${BIN_DIR}/${node}" ]]; then
         echo "找不到可执行文件 ${BIN_DIR}/${node}，先跑一次 ./sanitizer.sh build" >&2
         exit 1

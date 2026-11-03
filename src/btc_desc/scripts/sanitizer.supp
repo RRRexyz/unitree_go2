@@ -15,8 +15,8 @@ leak:libopencv_imgproc
 leak:libopencv_highgui
 leak:libopencv_calib3d
 leak:libtbb
-leak:libroscpp
-leak:librosconsole
-leak:libroslib
-leak:libxmlrpc
-leak:librosout
+leak:librclcpp
+leak:librcl
+leak:librcutils
+leak:librmw
+leak:libspdlog

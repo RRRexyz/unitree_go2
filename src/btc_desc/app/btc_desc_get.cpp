@@ -1,4 +1,4 @@
-#include <ros/ros.h>
+#include <rclcpp/rclcpp.hpp>
 
 #include <fstream>
 #include <iomanip>
@@ -14,35 +14,37 @@ int main(int argc, char **argv) {
     setlocale(LC_ALL, "");
     setlocale(LC_NUMERIC, "C");
     // 初始化节点
-    ros::init(argc, argv, "btc_desc_get");
-    ROS_INFO("BTC描述子提取节点启动！");
-    ros::NodeHandle nh;
+    rclcpp::init(argc, argv);
+    auto node = rclcpp::Node::make_shared("btc_desc_get");
+    RCLCPP_INFO(node->get_logger(), "BTC描述子提取节点启动！");
 
-    // 读取rosparam
-    auto cloud_overlap_thr = nh.param<double>("cloud_overlap_thr", 0.5);
-    auto setting_path      = nh.param<std::string>("setting_path", "");
-    auto pcds_dir          = nh.param<std::string>("pcds_dir", "");
-    auto pose_file         = nh.param<std::string>("pose_file", "");
+    // 读取节点参数
+    auto cloud_overlap_thr = node->declare_parameter<double>("cloud_overlap_thr", 0.5);
+    auto setting_path      = node->declare_parameter<std::string>("setting_path", "");
+    auto pcds_dir          = node->declare_parameter<std::string>("pcds_dir", "");
+    auto pose_file         = node->declare_parameter<std::string>("pose_file", "");
     // BTC描述子数据库的落盘路径，留空时默认放在位姿文件所在目录下
-    auto btc_db_file = nh.param<std::string>("btc_db_file", "");
+    auto btc_db_file = node->declare_parameter<std::string>("btc_db_file", "");
     if (btc_db_file.empty()) {
         const auto split_pos = pose_file.find_last_of('/');
         const auto db_dir    = (split_pos == std::string::npos) ? std::string("") : pose_file.substr(0, split_pos + 1);
         btc_db_file          = db_dir + "btc_db.bin";
     }
     // 数据库已经存在时是否强制丢弃并重新提取
-    auto force_rebuild = nh.param<bool>("force_rebuild", false);
+    auto force_rebuild = node->declare_parameter<bool>("force_rebuild", false);
+    // 保留该参数以兼容老的参数文件，描述子提取目前并不使用它
+    (void)cloud_overlap_thr;
 
     // 读取描述子提取算法的参数
     ConfigSetting config;
     load_config_setting(setting_path, config);
-    ROS_INFO_STREAM("算法参数文件 " << setting_path << " 读取成功");
+    RCLCPP_INFO_STREAM(node->get_logger(), "算法参数文件 " << setting_path << " 读取成功");
 
     // 读取位姿文件，同时获得帧id表
     std::vector<std::pair<Eigen::Vector3d, Eigen::Matrix3d>> pose_list;
     std::vector<double>                                      time_list;
     load_evo_pose_with_time(pose_file, pose_list, time_list);
-    ROS_INFO_STREAM("成功加载位姿文件：" << pose_file << " 共有 " << time_list.size() << " 帧");
+    RCLCPP_INFO_STREAM(node->get_logger(), "成功加载位姿文件：" << pose_file << " 共有 " << time_list.size() << " 帧");
 
     // 创建BTC描述提取器
     auto btc_manager               = std::make_unique<BtcDescManager>(config);
@@ -57,12 +59,12 @@ int main(int argc, char **argv) {
     // 数据库已经落过盘就直接加载，不必把描述子重新提取一遍
     bool db_loaded = false;
     if (force_rebuild) {
-        ROS_WARN("force_rebuild为true，忽略已存在的描述子数据库，重新提取");
+        RCLCPP_WARN(node->get_logger(), "force_rebuild为true，忽略已存在的描述子数据库，重新提取");
     } else if (db_exists(btc_db_file)) {
         const auto load_begin = Clock::now();
         if (!btc_manager->LoadBtcDatabase(btc_db_file)) {
             // 坏文件不应该让节点直接罢工，退化成重新提取，落盘时覆盖它
-            ROS_WARN_STREAM("描述子数据库加载失败，改为重新提取：" << btc_db_file);
+            RCLCPP_WARN_STREAM(node->get_logger(), "描述子数据库加载失败，改为重新提取：" << btc_db_file);
         } else {
             db_loaded = true;
             // 统计一下库里的帧数与描述子数，顺便确认它和当前数据集是否对得上
@@ -77,23 +79,25 @@ int main(int argc, char **argv) {
             const bool has_plane = !btc_manager->plane_cloud_vec_.empty();
             // 有平面点云的库是按帧号稠密存的，缺帧才算库和数据集对不上；老格式只能看描述子覆盖了多少帧
             const std::size_t db_frame_num = has_plane ? btc_manager->plane_cloud_vec_.size() : db_frame_ids.size();
-            ROS_INFO_STREAM("已从文件加载描述子数据库：" << btc_db_file << "，耗时 " << elapsed_ms(load_begin)
-                                                         << " ms");
-            ROS_INFO_STREAM("数据库中一共 " << db_frame_ids.size() << " 帧，" << db_btc_num << " 个BTC描述子，平面点云 "
-                                            << btc_manager->plane_cloud_vec_.size() << " 帧");
+            RCLCPP_INFO_STREAM(node->get_logger(), "已从文件加载描述子数据库：" << btc_db_file << "，耗时 "
+                                                                             << elapsed_ms(load_begin) << " ms");
+            RCLCPP_INFO_STREAM(node->get_logger(), "数据库中一共 " << db_frame_ids.size() << " 帧，" << db_btc_num
+                                                                   << " 个BTC描述子，平面点云 "
+                                                                   << btc_manager->plane_cloud_vec_.size() << " 帧");
             if (has_plane) {
-                ROS_INFO("描述子与平面点云都已恢复，可以直接用于新帧的回环检测");
+                RCLCPP_INFO(node->get_logger(), "描述子与平面点云都已恢复，可以直接用于新帧的回环检测");
             } else {
-                ROS_WARN("数据库是老格式，只恢复了描述子、没有平面点云，做不了平面ICP校验，建议force_rebuild重新提取");
+                RCLCPP_WARN(node->get_logger(),
+                            "数据库是老格式，只恢复了描述子、没有平面点云，做不了平面ICP校验，建议force_rebuild重新提取");
             }
             if (db_frame_num != pose_list.size()) {
-                ROS_WARN_STREAM("数据库帧数("
-                                << db_frame_num << ")与位姿文件帧数(" << pose_list.size()
-                                << ")不一致：如果这是中断后保存的半成品，把force_rebuild置为true重新提取");
+                RCLCPP_WARN_STREAM(node->get_logger(),
+                                   "数据库帧数(" << db_frame_num << ")与位姿文件帧数(" << pose_list.size()
+                                                 << ")不一致：如果这是中断后保存的半成品，把force_rebuild置为true重新提取");
             }
         }
     } else {
-        ROS_INFO_STREAM("描述子数据库不存在，开始提取：" << btc_db_file);
+        RCLCPP_INFO_STREAM(node->get_logger(), "描述子数据库不存在，开始提取：" << btc_db_file);
     }
 
     if (!db_loaded) {
@@ -107,11 +111,11 @@ int main(int argc, char **argv) {
         const auto       total_begin = Clock::now();
 
         bool finish = false;
-        while (ros::ok() && !finish) {
+        while (rclcpp::ok() && !finish) {
             for (std::size_t submap_id = 0; submap_id < pose_list.size(); ++submap_id) {
                 // 收到退出信号时停止提取，已经提取的描述子仍然会落盘
-                if (!ros::ok()) {
-                    ROS_WARN("收到退出信号，停止提取描述子");
+                if (!rclcpp::ok()) {
+                    RCLCPP_WARN(node->get_logger(), "收到退出信号，停止提取描述子");
                     break;
                 }
 
@@ -122,17 +126,17 @@ int main(int argc, char **argv) {
                 const std::string pcd_file = ss.str();
                 auto              cloud    = pcl::make_shared<pcl::PointCloud<pcl::PointXYZI>>();
                 if (reader.read(pcd_file, *cloud) == -1) {
-                    ROS_ERROR_STREAM("无法读取点云文件 " << pcd_file);
+                    RCLCPP_ERROR_STREAM(node->get_logger(), "无法读取点云文件 " << pcd_file);
                     ++read_fail_num;
                     continue;
                 }
                 if (cloud->empty()) {
-                    ROS_WARN_STREAM("点云为空，跳过子地图 " << submap_id << "：" << pcd_file);
+                    RCLCPP_WARN_STREAM(node->get_logger(), "点云为空，跳过子地图 " << submap_id << "：" << pcd_file);
                     ++empty_num;
                     continue;
                 }
-                ROS_INFO_STREAM("子地图 " << submap_id << " 点云加载成功，耗时 " << elapsed_ms(pcd_load_begin)
-                                          << " ms");
+                RCLCPP_INFO_STREAM(node->get_logger(), "子地图 " << submap_id << " 点云加载成功，耗时 "
+                                                                 << elapsed_ms(pcd_load_begin) << " ms");
 
                 // 2、用位姿把点云从雷达系变换到世界系：p_world = R * p_lidar + t
                 const Eigen::Vector3d &translation = pose_list[submap_id].first;
@@ -153,17 +157,19 @@ int main(int argc, char **argv) {
 
                 ++processed_num;
                 total_btc_num += btcs_vec.size();
-                ROS_INFO_STREAM("子地图 " << submap_id << " 描述子提取完成，BTC数量 " << btcs_vec.size() << "，耗时 "
-                                          << elapsed_ms(btc_extract_begin) << " ms");
+                RCLCPP_INFO_STREAM(node->get_logger(), "子地图 " << submap_id << " 描述子提取完成，BTC数量 "
+                                                                 << btcs_vec.size() << "，耗时 "
+                                                                 << elapsed_ms(btc_extract_begin) << " ms");
             }
             finish = true;
         }
 
         // 描述子数据库落盘，供后续直接加载，不必重新提取
-        // Ctrl-C后ros::ok()为false，rosconsole已经被关闭，所以这里用std::cout保证退出时也能看到结果
+        // Ctrl-C后进程可能已经进入退出流程，这里用std::cout保证结果一定能打出来
         const auto save_begin = Clock::now();
         if (!btc_manager->SaveBtcDatabase(btc_db_file)) {
             std::cout << "[Error] 描述子数据库保存失败：" << btc_db_file << std::endl;
+            rclcpp::shutdown();
             return 1;
         }
         std::cout << "[Info] 描述子数据库已保存：" << btc_db_file << "，耗时 " << elapsed_ms(save_begin) << " ms"
@@ -172,5 +178,6 @@ int main(int argc, char **argv) {
                   << " 个BTC描述子，读取失败 " << read_fail_num << " 帧，点云为空 " << empty_num << " 帧，总耗时 "
                   << elapsed_ms(total_begin) / 1000.0 << " s" << std::endl;
     }
+    rclcpp::shutdown();
     return 0;
 }
