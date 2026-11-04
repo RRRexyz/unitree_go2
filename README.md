@@ -9,8 +9,15 @@
 - 操作系统：Ubuntu 20.04
 - 中间件：ROS 2 Foxy（构建工具 `colcon`，包类型 `ament_cmake`）
 - 第三方库：PCL、OpenCV、Eigen、Ceres、TBB
+- 外部依赖：Livox SDK2（不属于 ROS 包，也不在仓库内，需要**手动编译并安装到系统**，见下方[编译](#编译)一节）
+- 工作区内的功能包：
+  - `btc_desc`：BTC 描述子建库与回环查询（一次性批处理节点）
+  - `FAST_LIO`：激光惯性里程计（FAST-LIO 的 ROS 2 版本），依赖 `livox_ros_driver2`
+  - `livox_ros_driver2`：Livox 雷达 ROS 2 驱动，提供 `FAST_LIO` 使用的 `CustomMsg` 消息类型
 
 ## 编译
+
+### 1. 安装基础依赖
 
 安装依赖（Ubuntu 20.04 + ROS 2 Foxy）：
 
@@ -18,15 +25,59 @@
 sudo apt install libpcl-dev libopencv-dev libeigen3-dev libceres-dev libtbb-dev
 ```
 
-在仓库根目录（`src/` 的上一层）编译：
+### 2. 手动编译安装 Livox SDK2
+
+`livox_ros_driver2` 依赖 Livox 官方 C++ SDK（[Livox-SDK2](https://github.com/Livox-SDK/Livox-SDK2)）。它不是 ROS 包，也没有随本仓库提供，需要**外部手动下载、编译并安装**到系统（默认安装到 `/usr/local`）：
+
+```bash
+git clone https://github.com/Livox-SDK/Livox-SDK2.git
+cd Livox-SDK2
+mkdir -p build && cd build
+cmake .. && make -j"$(nproc)"
+sudo make install
+```
+
+安装完成后确认以下两个文件存在（`livox_ros_driver2` 的 CMake 会直接到 `/usr/local` 下查找它们，缺一会编译失败）：
+
+```bash
+ls /usr/local/lib/liblivox_lidar_sdk_static.a /usr/local/include/livox_lidar_def.h
+```
+
+> SDK2 只需安装一次；如果之后重装或升级了 Livox SDK2，需要重新编译 `livox_ros_driver2` 和 `fast_lio`。
+
+### 3. 编译工作区
+
+`livox_ros_driver2` 的源码已经放在 `src/livox_ros_driver2`，和 `btc_desc`、`FAST_LIO` 一起用 `colcon` 编译即可，不需要再单独安装驱动：
 
 ```bash
 source /opt/ros/foxy/setup.bash
-colcon build --packages-select btc_desc
+cd <仓库根目录>   # src/ 的上一层
+colcon build
 source install/setup.bash
 ```
 
+如果只想编译 FAST-LIO（`colcon` 会自动先编译它依赖的 `livox_ros_driver2`）：
+
+```bash
+colcon build --packages-up-to fast_lio
+```
+
+> 不要单独执行 `colcon build --packages-select fast_lio`：此时工作区还没有 `livox_ros_driver2` 的安装前缀，CMake 的 `find_package(livox_ros_driver2 REQUIRED)` 会失败。
+
 ## 运行
+
+### FAST-LIO 建图
+
+先启动 Livox 驱动（以 MID360 为例），再启动 FAST-LIO：
+
+```bash
+ros2 launch livox_ros_driver2 msg_MID360_launch.py
+ros2 launch fast_lio mapping.launch.py
+```
+
+`mapping.launch.py` 默认加载 `config/mid360.yaml`，可用 `config_file:=avia.yaml` 切换雷达型号（可选 `avia`、`horizon`、`mid360`、`ouster64`、`velodyne`），加 `rviz:=false` 可关闭 RViz。
+
+### BTC 描述子建库与回环查询
 
 两个节点都是一次性批处理：跑完提取/查询就自己退出，不需要 `spin`，也不会订阅或发布任何话题。
 
@@ -59,7 +110,7 @@ ros2 run btc_desc btc_desc_get_node --ros-args \
   -p btc_db_file:=/path/to/campus1/btc_db.bin
 ```
 
-### 数据集目录约定
+#### 数据集目录约定
 
 `data_root` 下的结构（对应 `data/btc_input` 的样例组织）：
 
@@ -78,7 +129,7 @@ ros2 run btc_desc btc_desc_get_node --ros-args \
 
 数据格式（PCD 头、位姿 8 列与坐标系约定）见 [docs/输入数据最小规范.md](src/btc_desc/docs/输入数据最小规范.md)。
 
-### 节点参数
+#### 节点参数
 
 `btc_desc_get_node`：
 
