@@ -1,0 +1,12 @@
+# clangd 配置：仅影响编辑器/索引，不影响 colcon 构建。
+#
+# FAST_LIO 直接 #include <omp.h>，而本机 OpenMP 头文件只存在于 GCC 自带的
+# 目录 /usr/lib/gcc/x86_64-linux-gnu/10/include/omp.h（libgomp），clangd
+# (clang) 默认不会搜索该目录，于是报 'omp.h' file not found，并连带把
+# <vector>/<string> 等标准库头文件解析成一堆假错误。这里把该目录加入
+# 系统头文件搜索路径。
+#
+# 如果你用 apt 安装了 clang 的 OpenMP 运行库（sudo apt install libomp-18-dev），
+# 它会在 clang 自己的 resource dir 里提供 omp.h，那时可以删掉下面这行。
+CompileFlags:
+  Add: [-idirafter, /usr/lib/gcc/x86_64-linux-gnu/10/include]
