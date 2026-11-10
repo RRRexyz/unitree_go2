@@ -1,6 +1,9 @@
 #include <rclcpp/rclcpp.hpp>
 
+#include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -14,6 +17,46 @@ namespace {
 // of 20000 entries, so the frame number of the database has to stay below it
 constexpr std::size_t kMaxDbFrameNum = 20000;
 constexpr double      kRadToDeg      = 180.0 / M_PI;
+
+// no_pose 模式没有位姿文件的行数可当循环上界，只能从点云目录推导帧数。
+// 这里取 %06d.pcd 的最大序号加一，而不是「从 000000 起的连续前缀」：中间断一帧时
+// 主循环还能按既有的「读不到就跳过」继续后面的帧，不会静默截断整条序列。
+bool scan_query_frames(const std::string &dir, std::size_t &frame_num, std::size_t &file_num) {
+    frame_num = 0;
+    file_num  = 0;
+    std::error_code                     ec;
+    std::filesystem::directory_iterator it(dir, ec);
+    if (ec) {
+        return false;
+    }
+    const std::filesystem::directory_iterator end;
+    std::size_t                               max_index = 0;
+    while (it != end) {
+        const std::filesystem::directory_entry &entry = *it;
+        std::error_code                          entry_ec;
+        if (entry.is_regular_file(entry_ec) && !entry_ec) {
+            const std::string name = entry.path().filename().string();
+            // 只认 6 位数字 + .pcd，和主循环拼 %06d.pcd 的约定保持一致
+            const bool frame_name = name.size() == 10 &&
+                                    std::all_of(name.begin(), name.begin() + 6, [](unsigned char c) {
+                                        return std::isdigit(c) != 0;
+                                    }) &&
+                                    name.compare(6, 4, ".pcd") == 0;
+            if (frame_name) {
+                const std::size_t index = static_cast<std::size_t>(std::stoul(name.substr(0, 6)));
+                max_index               = std::max(max_index, index);
+                ++file_num;
+            }
+        }
+        it.increment(ec);
+        if (ec) {
+            // 目录项读失败时停在已扫到的部分，缺的帧由主循环按跳过处理
+            break;
+        }
+    }
+    frame_num = (file_num == 0) ? 0 : max_index + 1;
+    return true;
+}
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -30,12 +73,26 @@ int main(int argc, char **argv) {
     auto btc_db_file     = node->declare_parameter<std::string>("btc_db_file", "");
     auto query_pcds_dir  = node->declare_parameter<std::string>("query_pcds_dir", "");
     auto query_pose_file = node->declare_parameter<std::string>("query_pose_file", "");
-    // 回环结果的落盘路径，留空时默认放在查询位姿文件所在目录下
+    // no_pose 模式：查询帧没有位姿（重定位粗匹配），不读位姿文件，按点云目录推导帧数后
+    // 一律用恒等位姿，点云保持雷达系不变，检索得到的变换就是 T_map<-lidar
+    auto no_pose = node->declare_parameter<bool>("no_pose", true);
+    // 候选过滤的帧号间隔：只接受与查询帧号相差超过该值的库帧。查询帧号接在库尾之后，
+    // 所以 -1 表示沿用 config 的值；跨序列重定位时置 0 可以关掉这个过滤
+    auto skip_near_num = node->declare_parameter<int>("skip_near_num", -1);
+    // 回环结果的落盘路径，留空时默认放在查询位姿文件所在目录下；
+    // no_pose 模式下没有位姿文件，改放到查询点云目录的上一级
     auto output_csv = node->declare_parameter<std::string>("output_csv", "");
     if (output_csv.empty()) {
-        const auto split_pos = query_pose_file.find_last_of('/');
+        std::string anchor = query_pose_file;
+        if (no_pose) {
+            anchor = query_pcds_dir;
+            while (anchor.size() > 1 && anchor.back() == '/') {
+                anchor.pop_back();
+            }
+        }
+        const auto split_pos = anchor.find_last_of('/');
         const auto csv_dir =
-            (split_pos == std::string::npos) ? std::string("") : query_pose_file.substr(0, split_pos + 1);
+            (split_pos == std::string::npos) ? std::string("") : anchor.substr(0, split_pos + 1);
         output_csv = csv_dir + "loop_result.csv";
     }
 
@@ -43,17 +100,58 @@ int main(int argc, char **argv) {
     ConfigSetting config;
     load_config_setting(setting_path, config);
     RCLCPP_INFO_STREAM(node->get_logger(), "算法参数文件 " << setting_path << " 读取成功");
+    if (skip_near_num >= 0) {
+        config.skip_near_num_ = skip_near_num;
+        RCLCPP_INFO_STREAM(node->get_logger(), "skip_near_num 覆盖为 " << skip_near_num << "（不再使用算法参数文件里的值）");
+    }
 
-    // 读取查询序列的位姿，查询帧的点云用它变换到世界系
+    // 读取查询序列的位姿，查询帧的点云用它变换到世界系。
+    // no_pose 模式下不读位姿，帧数由点云文件的序号推导，位姿一律取恒等（点云不做变换）
     std::vector<std::pair<Eigen::Vector3d, Eigen::Matrix3d>> pose_list;
     std::vector<double>                                      time_list;
-    load_evo_pose_with_time(query_pose_file, pose_list, time_list);
-    RCLCPP_INFO_STREAM(node->get_logger(), "成功加载查询位姿文件：" << query_pose_file << " 共有 " << pose_list.size()
-                                                                    << " 帧");
-    if (pose_list.empty()) {
-        RCLCPP_ERROR(node->get_logger(), "查询位姿文件为空，无法查询");
-        rclcpp::shutdown();
-        return 1;
+    if (no_pose) {
+        if (!query_pose_file.empty()) {
+            RCLCPP_WARN_STREAM(node->get_logger(), "no_pose 为 true，忽略查询位姿文件：" << query_pose_file);
+        }
+        std::size_t frame_num = 0;
+        std::size_t file_num  = 0;
+        if (!scan_query_frames(query_pcds_dir, frame_num, file_num)) {
+            RCLCPP_ERROR_STREAM(node->get_logger(), "无法扫描查询点云目录：" << query_pcds_dir);
+            rclcpp::shutdown();
+            return 1;
+        }
+        if (frame_num == 0) {
+            RCLCPP_ERROR_STREAM(node->get_logger(),
+                                "查询点云目录下没有 %06d.pcd 文件，无法查询：" << query_pcds_dir);
+            rclcpp::shutdown();
+            return 1;
+        }
+        // 帧号要写进 unsigned short，超过上限时后面的检查也会失败，这里先挡掉，
+        // 免得一个序号异常大的文件让下面的 pose_list 白分配一大片内存
+        if (frame_num > 0xFFFFu) {
+            RCLCPP_ERROR_STREAM(node->get_logger(), "查询点云的最大序号推导出 " << frame_num << " 帧，超过查询帧号上限");
+            rclcpp::shutdown();
+            return 1;
+        }
+        pose_list.assign(frame_num, {Eigen::Vector3d::Zero(), Eigen::Matrix3d::Identity()});
+        RCLCPP_INFO_STREAM(node->get_logger(), "no_pose 模式：不使用位姿，查询点云目录下共 " << file_num
+                                                                                           << " 个PCD，按最大序号推导出 "
+                                                                                           << frame_num
+                                                                                           << " 帧，全部使用恒等位姿");
+        if (file_num != frame_num) {
+            RCLCPP_WARN_STREAM(node->get_logger(), "查询帧序号有缺口：按最大序号应有 " << frame_num << " 帧，实际只有 "
+                                                                                    << file_num
+                                                                                    << " 个PCD，缺口帧会被跳过");
+        }
+    } else {
+        load_evo_pose_with_time(query_pose_file, pose_list, time_list);
+        RCLCPP_INFO_STREAM(node->get_logger(), "成功加载查询位姿文件：" << query_pose_file << " 共有 "
+                                                                        << pose_list.size() << " 帧");
+        if (pose_list.empty()) {
+            RCLCPP_ERROR(node->get_logger(), "查询位姿文件为空，无法查询");
+            rclcpp::shutdown();
+            return 1;
+        }
     }
 
     // 创建描述子检索器并加载数据库，查询过程只读数据库，不往里加描述子

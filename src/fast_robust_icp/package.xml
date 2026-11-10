@@ -1,0 +1,28 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>fast_robust_icp</name>
+  <version>1.0.0</version>
+  <description>
+    Fast and Robust ICP（FRICP）的 ROS 2 封装：把上游 main.cpp 的命令行参数搬成节点参数，
+    支持 ros2 launch 传参、文件与话题两种输入方式。
+  </description>
+  <maintainer email="rex@todo.todo">rex</maintainer>
+  <license>MIT</license>
+
+  <!-- 构建工具 -->
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <!-- 运行时/编译期依赖：只保留源码里真正用到的 -->
+  <depend>rclcpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>std_srvs</depend>
+  <depend>rcl_interfaces</depend>
+  <depend>eigen</depend>
+
+  <!-- 算法用 OpenMP 加速，二者都来自 gcc 运行时，无需额外 rosdep 键 -->
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
