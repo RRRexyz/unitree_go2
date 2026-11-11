@@ -510,37 +510,36 @@ void publish_frame_world(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::Share
         publish_count -= PUBFRAME_PERIOD;
     }
 
-    /**************** save map ****************/
-    /* 1. make sure you have enough memories
-    /* 2. noted that pcd save will influence the real-time performences **/
-    /*
-    if (pcd_save_en)
+}
+
+/**************** save map ****************/
+/* 1. make sure you have enough memories
+/* 2. noted that pcd save will influence the real-time performences **/
+void pcd_save_frame()
+{
+    int size = feats_undistort->points.size();
+    PointCloudXYZI::Ptr laserCloudWorld( \
+                    new PointCloudXYZI(size, 1));
+
+    for (int i = 0; i < size; i++)
     {
-        int size = feats_undistort->points.size();
-        PointCloudXYZI::Ptr laserCloudWorld( \
-                        new PointCloudXYZI(size, 1));
-
-        for (int i = 0; i < size; i++)
-        {
-            RGBpointBodyToWorld(&feats_undistort->points[i], \
-                                &laserCloudWorld->points[i]);
-        }
-        *pcl_wait_save += *laserCloudWorld;
-
-        static int scan_wait_num = 0;
-        scan_wait_num ++;
-        if (pcl_wait_save->size() > 0 && pcd_save_interval > 0  && scan_wait_num >= pcd_save_interval)
-        {
-            pcd_index ++;
-            string all_points_dir(string(string(ROOT_DIR) + "PCD/scans_") + to_string(pcd_index) + string(".pcd"));
-            pcl::PCDWriter pcd_writer;
-            cout << "current scan saved to /PCD/" << all_points_dir << endl;
-            pcd_writer.writeBinary(all_points_dir, *pcl_wait_save);
-            pcl_wait_save->clear();
-            scan_wait_num = 0;
-        }
+        RGBpointBodyToWorld(&feats_undistort->points[i], \
+                            &laserCloudWorld->points[i]);
     }
-    */
+    *pcl_wait_save += *laserCloudWorld;
+
+    static int scan_wait_num = 0;
+    scan_wait_num ++;
+    if (pcl_wait_save->size() > 0 && pcd_save_interval > 0  && scan_wait_num >= pcd_save_interval)
+    {
+        pcd_index ++;
+        string all_points_dir(string(string(ROOT_DIR) + "PCD/scans_") + to_string(pcd_index) + string(".pcd"));
+        pcl::PCDWriter pcd_writer;
+        cout << "current scan saved to " << all_points_dir << endl;
+        pcd_writer.writeBinary(all_points_dir, *pcl_wait_save);
+        pcl_wait_save->clear();
+        scan_wait_num = 0;
+    }
 }
 
 void publish_frame_body(rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudFull_body)
@@ -1074,6 +1073,7 @@ private:
             if (scan_pub_en && scan_body_pub_en) publish_frame_body(pubLaserCloudFull_body_);
             if (effect_pub_en) publish_effect_world(pubLaserCloudEffect_);
             // if (map_pub_en) publish_map(pubLaserCloudMap_);
+            if (pcd_save_en)     pcd_save_frame();
 
             /*** Debug variables ***/
             if (runtime_pos_log)
@@ -1169,11 +1169,30 @@ int main(int argc, char** argv)
     /* 2. pcd save will largely influence the real-time performences **/
     if (pcl_wait_save->size() > 0 && pcd_save_en)
     {
-        string file_name = string("scans.pcd");
-        string all_points_dir(string(string(ROOT_DIR) + "PCD/") + file_name);
+        string all_points_dir = map_file_path;
+        if (all_points_dir.empty())
+        {
+            all_points_dir = string(ROOT_DIR) + "PCD/scans.pcd";
+        }
+        else if (all_points_dir[0] != '/')
+        {
+            char cwd_buf[1024] = {0};
+            while (all_points_dir.rfind("./", 0) == 0)
+                all_points_dir = all_points_dir.substr(2);
+            if (getcwd(cwd_buf, sizeof(cwd_buf)) != nullptr)
+                all_points_dir = string(cwd_buf) + "/" + all_points_dir;
+        }
         pcl::PCDWriter pcd_writer;
-        cout << "current scan saved to /PCD/" << file_name<<endl;
-        pcd_writer.writeBinary(all_points_dir, *pcl_wait_save);
+        cout << "current scan saved to " << all_points_dir
+             << " (" << pcl_wait_save->size() << " points)" << endl;
+        try
+        {
+            pcd_writer.writeBinary(all_points_dir, *pcl_wait_save);
+        }
+        catch (const std::exception &e)
+        {
+            std::cerr << "Failed to save pcd to " << all_points_dir << ": " << e.what() << std::endl;
+        }
     }
 
     if (runtime_pos_log)

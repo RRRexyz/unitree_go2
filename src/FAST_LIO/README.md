@@ -141,7 +141,7 @@ Edit ``` config/avia.yaml ``` to set the below parameters:
 
 ### 3.4 PCD file save
 
-Set ``` pcd_save_enable ``` in launchfile to ``` 1 ```. All the scans (in global frame) will be accumulated and saved to the file ``` FAST_LIO/PCD/scans.pcd ``` after the FAST-LIO is terminated. ```pcl_viewer scans.pcd``` can visualize the point clouds.
+Set ``` pcd_save.pcd_save_en ``` to ``` true ``` in the config file (e.g. ``` config/mid360.yaml ```). All the scans (in global frame) are accumulated and, when FAST-LIO is terminated (Ctrl-C), written to the file given by ``` map_file_path ``` (relative paths are resolved against the directory the node was started from). If ``` map_file_path ``` is empty, the map is written to ``` FAST_LIO/PCD/scans.pcd ``` instead. Setting ``` pcd_save.interval ``` to a positive number additionally dumps ``` PCD/scans_<n>.pcd ``` every ``` interval ``` scans. ```pcl_viewer <file>.pcd``` can visualize the point cloud.
 
 *Tips for pcl_viewer:*
 - change what to visualize/color by pressing keyboard 1,2,3,4,5 when pcl_viewer is running. 
