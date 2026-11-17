@@ -297,7 +297,8 @@ RegistrationResult register_clouds(
         res_trans = pars.res_trans;
         energy = pars.convergence_energy;
         gt_mse = pars.convergence_gt_mse;
-        iterations = pars.convergence_iter;
+        // convergence_iter 是"跳出时的循环下标"，从 0 起算，加 1 才是真正跑过的迭代次数
+        iterations = pars.convergence_iter + 1;
         break;
       }
     case Method::AA_ICP: {
@@ -306,7 +307,8 @@ RegistrationResult register_clouds(
         res_trans = pars.res_trans;
         energy = pars.convergence_energy;
         gt_mse = pars.convergence_gt_mse;
-        iterations = pars.convergence_iter;
+        // convergence_iter 是"跳出时的循环下标"，从 0 起算，加 1 才是真正跑过的迭代次数
+        iterations = pars.convergence_iter + 1;
         break;
       }
     case Method::FICP: {
@@ -316,7 +318,8 @@ RegistrationResult register_clouds(
         res_trans = pars.res_trans;
         energy = pars.convergence_energy;
         gt_mse = pars.convergence_gt_mse;
-        iterations = pars.convergence_iter;
+        // convergence_iter 是"跳出时的循环下标"，从 0 起算，加 1 才是真正跑过的迭代次数
+        iterations = pars.convergence_iter + 1;
         break;
       }
     case Method::RICP: {
@@ -326,7 +329,8 @@ RegistrationResult register_clouds(
         res_trans = pars.res_trans;
         energy = pars.convergence_energy;
         gt_mse = pars.convergence_gt_mse;
-        iterations = pars.convergence_iter;
+        // convergence_iter 是"跳出时的循环下标"，从 0 起算，加 1 才是真正跑过的迭代次数
+        iterations = pars.convergence_iter + 1;
         break;
       }
     case Method::PPL: {
@@ -336,7 +340,8 @@ RegistrationResult register_clouds(
         res_trans = pars.res_trans;
         energy = pars.convergence_energy;
         gt_mse = pars.convergence_gt_mse;
-        iterations = pars.convergence_iter;
+        // convergence_iter 是"跳出时的循环下标"，从 0 起算，加 1 才是真正跑过的迭代次数
+        iterations = pars.convergence_iter + 1;
         break;
       }
     case Method::RPPL: {
@@ -347,7 +352,8 @@ RegistrationResult register_clouds(
         res_trans = pars.res_trans;
         energy = pars.convergence_energy;
         gt_mse = pars.convergence_gt_mse;
-        iterations = pars.convergence_iter;
+        // convergence_iter 是"跳出时的循环下标"，从 0 起算，加 1 才是真正跑过的迭代次数
+        iterations = pars.convergence_iter + 1;
         break;
       }
     case Method::SparseICP: {

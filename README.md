@@ -12,7 +12,7 @@
 - 外部依赖：Livox SDK2（不属于 ROS 包，也不在仓库内，需要**手动编译并安装到系统**，见下方[编译](#编译)一节）
 - 工作区内的功能包：
   - `btc_desc`：BTC 描述子建库与回环查询（一次性批处理节点）
-  - `fast_robust_icp`：快速鲁棒 ICP 配准，为回环结果求较准的初始位姿（参数全部经 `ros2 launch` 传入，支持 `.ply` / `.obj` / `.pcd` 输入）
+  - `fast_robust_icp`：快速鲁棒 ICP 配准，为回环结果求较准的初始位姿（参数全部经 `ros2 launch` 传入，支持 `.ply` / `.obj` / `.pcd` 输入）；批量模式 `fricp_reloc_node` 直接读回环 CSV、逐帧输出位姿
   - `FAST_LIO`：激光惯性里程计（FAST-LIO 的 ROS 2 版本），依赖 `livox_ros_driver2`
   - `livox_ros_driver2`：Livox 雷达 ROS 2 驱动，提供 `FAST_LIO` 使用的 `CustomMsg` 消息类型
 
@@ -221,6 +221,21 @@ ros2 service call /fricp_node/register std_srvs/srv/Trigger "{}"
 ```
 
 默认 `method:=3`（鲁棒 ICP）；`method:=0`～`7` 可切换 ICP、AA-ICP、FICP、RICP、点到面 ICP、鲁棒点到面 ICP、SparseICP、Sparse 点到面，其中点到面（4/5/7）要求目标点云带法向。常用参数还有 `max_icp`、`stop`、`center_align`、`use_init`+`init_trans_file`、`out_dir`、`auto_register`。完整参数表、接口说明以及和上游实现的差异见 [src/fast_robust_icp/README.md](src/fast_robust_icp/README.md)，`ros2 launch fast_robust_icp fricp.launch.py --show-args` 也能直接列出全部参数。
+
+重定位批处理用 `fricp_reloc_node`：读回环结果 `loop_result.csv`，对每个查询帧在先验地图的局部子图上做一次精配准，输出 `reloc_result.csv`（位姿、内点率、修正量、来源），需要时再写每帧的 4×4 变换：
+
+```bash
+ros2 launch fast_robust_icp fricp_reloc.launch.py \
+  loop_csv:=/home/rex/data/campus/btc_input/campus1_query/loop_result.csv \
+  map_pcd_dir:=/home/rex/data/campus/btc_input/campus1/velodyne \
+  map_pose_file:=/home/rex/data/campus/btc_input/campus1/pose.txt \
+  query_pcd_dir:=/home/rex/data/campus/btc_input/campus1_query/velodyne \
+  output_csv:=/home/rex/data/campus/btc_input/campus1_query/reloc_result.csv \
+  out_trans_dir:=/home/rex/data/campus/btc_input/campus1_query/reloc_trans \
+  save_transforms:=true
+```
+
+campus1 上实测 40 条回环 39 条达标、单帧约 3.5 s（建图 6~8 s 一次性）。但要注意：内点率的提升主要来自回环初值邻域的网格细化，FRICP 本身只在小部分帧上起作用；当前输出的精度是 0.2~0.5 m 量级，`fitness` 只反映"落在高覆盖盆地里"，不能当作绝对精度。评估方法、消融数据和已知局限见 [src/fast_robust_icp/docs/精度评估与局限.md](src/fast_robust_icp/docs/精度评估与局限.md)。
 
 ## 内存检测
 

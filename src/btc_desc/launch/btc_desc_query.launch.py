@@ -41,7 +41,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument(
             'data_root',
-            default_value='/home/rex/project/rosbag_extract/btc_input',
+            default_value='/home/rex/data/campus/btc_input',
             description='数据集根目录，下面按 <序列名>_db、<序列名>_query 组织',
         ),
         DeclareLaunchArgument(

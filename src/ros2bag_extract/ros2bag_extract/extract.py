@@ -29,6 +29,7 @@ from .custom_msg import parse_custom_msg
 from .image_msg import parse_compressed_image
 from .pcd_io import write_pcd
 from .pose_utils import (
+    default_extrinsic,
     load_extrinsic,
     load_odometry,
     nearest_index,
@@ -118,7 +119,8 @@ def _parse_args(mode, argv):
                         help='里程计话题，类型必须是 nav_msgs/msg/Odometry')
     parser.add_argument('--extrinsic', default='',
                         help='lidar->IMU 外参 yaml（campus.yaml 或 FAST-LIO 配置）；'
-                             '不给则按同坐标系处理')
+                             '不给则用 MID360 典型外参 '
+                             'extrinsic_T=[-0.011, -0.02329, 0.04412]、extrinsic_R=I')
     parser.add_argument('--sync-tol', type=float, default=0.03,
                         help='点云与 odom 的最大时间差（秒），超过就丢弃该帧')
     parser.add_argument('--every-n', type=int, default=1, help='每 N 帧取一帧')
@@ -156,11 +158,12 @@ def extract(args):
     _log(f'里程计 bag：{odom_bag}（{args.odom_topic}）')
     if args.extrinsic:
         rotation_il, translation_il = load_extrinsic(args.extrinsic)
-        _log(f'外参：{args.extrinsic}，t_i_l={np.round(translation_il, 4).tolist()}')
+        _log(f'外参：{args.extrinsic}，t_i_l={np.round(translation_il, 5).tolist()}')
     else:
-        rotation_il = np.eye(3)
-        translation_il = np.zeros(3)
-        _log('WARN 未提供 --extrinsic，按 IMU 与 lidar 同坐标系处理（几厘米误差）')
+        rotation_il, translation_il = default_extrinsic()
+        _log('未提供 --extrinsic，用 MID360 典型外参：'
+             f't_i_l={np.round(translation_il, 5).tolist()}，extrinsic_R=I'
+             '（FAST-LIO2 mid360.yaml；若 LIO 端开了 extrinsic_est_en，实际值有厘米级偏差）')
     quaternion_il = quat_from_matrix(rotation_il)
 
     odom_stamps, odom_positions, odom_quaternions = load_odometry(

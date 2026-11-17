@@ -11,6 +11,8 @@
 - 新增话题/服务接口，可以在线接收两帧点云后按需触发配准；
 - 输入支持 `.ply` / `.obj` / `.pcd`（PCD 的 ascii、binary、binary_compressed 都能读，
   解析器是包内自研的，不依赖 PCL）；
+- 新增 `fricp_reloc_node`：把 btc_desc 的回环检测结果（`loop_result.csv`）逐帧精配准，
+  对每个查询帧输出精确位姿（详见 [重定位精配准](#重定位精配准fricp_reloc_node)）；
 - 输出（`m<method>trans.txt` 与对齐后的点云）与上游保持相同格式，点云格式**跟随输入**：
   `.pcd` 输入写 `m<method>reg_pc.pcd`，`.ply` / `.obj` 输入写 `m<method>reg_pc.ply`；
   `data/` 里保留了上游的样例点云和参考结果 `data/res/m3trans.txt`。
@@ -88,6 +90,169 @@ ros2 launch fast_robust_icp fricp.launch.py use_init:=true init_trans_file:=/tmp
 ros2 launch fast_robust_icp fricp.launch.py --show-args
 ```
 
+## 重定位精配准（fricp_reloc_node）
+
+`fricp_node` 是"给它两帧点云、它配一次"的通用节点；`fricp_reloc_node` 是给重定位链路
+专门做的批处理节点：读 btc_desc 的回环结果，对每个查询帧做一次局部精配准，输出位姿。
+
+> 关于精度：本节点的内点率提升主要来自"初值邻域网格细化"，FRICP 只在小部分帧上起作用；
+> 当前输出的精度是 **0.2~0.5 m 量级**（受种子网格步长限制），不是厘米级。
+> 完整消融、独立评估口径与已知局限见 [docs/精度评估与局限.md](docs/精度评估与局限.md)。
+
+### 输入约定
+
+与 `btc_desc` 的数据集约定一致（`<data_root>` 下的三件套）：
+
+```text
+<data_root>/campus1/velodyne/000000.pcd ...   建库序列的原始单帧点云（雷达系）
+<data_root>/campus1/pose.txt                  建库序列位姿（每行 x y z qx qy qz qw，可带时间戳列）
+<data_root>/campus1_query/velodyne/000000.pcd ...  查询序列的原始单帧点云
+<data_root>/campus1_query/loop_result.csv      btc_desc_query 的输出
+```
+
+`loop_result.csv` 的列是 `query_id,cand_id,score,tx,ty,tz,yaw`。在 `no_pose:=true`
+（把查询当粗匹配）下，`tx ty tz yaw` 就是 **T_map<-lidar 的绝对位姿**（米 / 度），
+这也是 `csv_mode:=absolute`（默认）的语义；如果回环是按"查询帧到候选帧"的相对位姿语义
+生成的，用 `csv_mode:=compose` 与候选帧位姿复合。
+
+### 运行
+
+```bash
+ros2 launch fast_robust_icp fricp_reloc.launch.py \
+  loop_csv:=/home/rex/data/campus/btc_input/campus1_query/loop_result.csv \
+  map_pcd_dir:=/home/rex/data/campus/btc_input/campus1/velodyne \
+  map_pose_file:=/home/rex/data/campus/btc_input/campus1/pose.txt \
+  query_pcd_dir:=/home/rex/data/campus/btc_input/campus1_query/velodyne \
+  output_csv:=/home/rex/data/campus/btc_input/campus1_query/reloc_result.csv \
+  out_trans_dir:=/home/rex/data/campus/btc_input/campus1_query/reloc_trans \
+  save_transforms:=true
+```
+
+等价于直接 `ros2 run fast_robust_icp fricp_reloc_node --ros-args -p loop_csv:=...`。
+先验地图只在启动时建一次（体素降采样 + 全局 KD-tree），之后每帧只在自己的局部子图上配准。
+
+### 每帧做了什么
+
+1. **建先验地图**：把建库序列每帧点云按 `pose.txt` 变到 map 系，按 `voxel_leaf`
+   （默认 0.3 m）体素降采样，整图建一棵 KD-tree（本仓库数据 1746 帧 → 约 103 万点，
+   建图 6~8 s）；
+2. **裁局部子图**：以回环初值为中心裁半径 `submap_radius` 的地图点，用 `normal_k`
+   邻域 PCA 现估法向（原始 PCD 只有 xyz，没有法向字段）；
+3. **初值邻域细化（种子搜索）**：在初值邻域做小范围 4 自由度搜索（`seed_xy` / `seed_z` /
+   `seed_yaw_deg`，默认 ±1.5 m / ±1.5 m / ±6°），用局部子图上的内点率挑最好的起点。
+   回环粗位姿的误差主要就在 z（三角化对高度不敏感）和几度航向，实测这一步能把内点率
+   从 0.2 量级提到 0.6~0.9——这也是当前精度的主要来源，同时它的网格步长（xy 0.5 m /
+   z 0.25 m / yaw 2°）就是当前精度的下界。原理、伪代码与参数见
+   [docs/邻域网格细化.md](docs/邻域网格细化.md)；
+4. **精配准**：从该起点跑 `method`（默认 5=RPPL，鲁棒点到面）配准，
+   但**只允许小幅修正**（`max_refine_shift_xy` / `max_refine_shift_z` /
+   `max_refine_yaw_deg`，默认 1 m / 1 m / 3°）：超过就保留第 3 步的结果。
+   这一步是必要的——校园/园区这类长直街道、同型楼房很容易让 ICP 沿一条"谷"滑出十几米，
+   残差反而更小；
+5. **判定与限幅**：用内点率（`fitness`）+ 截尾 RMSE（`rmse`）对全局地图打分，
+   与门限 `accept_fitness` / `accept_rmse` 比较得到 `ok`；整体相对初值的修正量若超过
+   `max_shift_xy` / `max_shift_z` / `max_shift_yaw_deg`，或内点率反而变差
+   （`keep_init_if_worse`），退回初值并在 `note` 里写明原因。注意这两个指标只用于
+   "在同一个初值附近挑更好的解"，**不能当绝对精度**（见下面的实测与调参建议）。
+
+同一查询帧有多条回环时，逐条试、按内点率最优取一条（`max_candidates` 限制条数）。
+
+### 输出
+
+`output_csv` 每帧一行，列含义：
+
+| 列 | 说明 |
+| --- | --- |
+| `query_id` / `cand_id` / `score` | 回环检测原始信息，便于对照 |
+| `ok` | 1=达标（内点率与 RMSE 都过门限），0=未达标（仍输出位姿，谨慎使用） |
+| `x` `y` `z` | 精配准后的 T_map<-lidar 平移（米） |
+| `qx` `qy` `qz` `qw` | 旋转四元数（统一 w≥0） |
+| `yaw_deg` | 航向角（度） |
+| `fitness` / `rmse` | 内点率 / 截尾 RMSE（米），对全局先验地图计算 |
+| `iterations` / `ms` | ICP 迭代次数 / 这一帧总耗时（毫秒，含建子图与估法向） |
+| `fallback` | 是否用了多假设兜底（默认关） |
+| `shift_m` / `shift_yaw_deg` | 相对回环初值的总修正量（米 / 度） |
+| `fitness_init` / `rmse_init` | 回环初值本身的同口径得分（判断精配准有没有真的变好） |
+| `fitness_seed` / `rmse_seed` | 邻域细化结果的得分（没采纳种子时与 `fitness_init` 相同） |
+| `fitness_solved` / `rmse_solved` | ICP 自己给出的解的得分（限幅回退前，诊断滑走程度用） |
+| `seed` | 1=采用了邻域细化结果 |
+| `source` | 最终位姿来源：`icp` / `seed` / `init`（回退初值） |
+
+> `fitness` 只说明位姿落在某个高覆盖的盆地里，**不代表精度**（相距 4.44 m 的两个解可以打平），
+> 验收请用 [docs/精度评估与局限.md](docs/精度评估与局限.md) 里的独立口径。
+
+`save_transforms:=true` 时，`out_trans_dir` 下还会写每帧的 4×4 变换
+`<query_id 6 位>trans.txt`（行主序，与包内其它 `m<method>trans.txt` 一致）。
+
+### 参数
+
+| 参数 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `loop_csv` | string | `""` | 回环结果 CSV（必填） |
+| `map_pcd_dir` | string | `""` | 先验地图 PCD 目录（必填） |
+| `map_pose_file` | string | `""` | 建库序列 pose.txt（必填） |
+| `query_pcd_dir` | string | `""` | 查询帧 PCD 目录（必填） |
+| `output_csv` | string | `""` | 结果 CSV（必填） |
+| `out_trans_dir` | string | `""` | 每帧变换 txt 输出目录 |
+| `save_transforms` | bool | `false` | 是否写每帧变换 txt |
+| `csv_mode` | string | `absolute` | `absolute` / `compose`，回环位姿语义 |
+| `voxel_leaf` | double | `0.3` | 先验地图体素边长（米） |
+| `submap_radius` | double | `20.0` | 局部子图半径（米） |
+| `submap_z_half` | double | `20.0` | 局部子图 z 半高（米） |
+| `source_radius` | double | `20.0` | 查询帧裁剪半径（米），建议不高于 `submap_radius` |
+| `normal_k` | int | `10` | 法向估计的邻域点数 |
+| `method` | int | `5` | 配准方法编号，见[配准方法](#配准方法) |
+| `max_icp` | int | `50` | 最大迭代次数 |
+| `stop` | double | `1e-5` | 收敛阈值 |
+| `anderson_m` / `nu_begin_k` / `nu_end_k` / `nu_alpha` / `sparse_p` | | 同上表 | 鲁棒核与 Anderson 参数 |
+| `center_align` | bool | `true` | 是否去均值 |
+| `print_energy` | bool | `false` | 是否打印能量 |
+| `verbose` | bool | `true` | 是否打印建图信息与分阶段耗时 |
+| `eval_inlier_dist` | double | `0.3` | 内点判定距离（米） |
+| `eval_trim_ratio` | double | `0.7` | 算 RMSE 时只用最近的比例点 |
+| `accept_fitness` | double | `0.25` | 内点率门限 |
+| `accept_rmse` | double | `0.60` | 截尾 RMSE 门限（米） |
+| `max_shift_xy` / `max_shift_z` / `max_shift_yaw_deg` | double | `8.0` / `4.0` / `25.0` | 相对初值的总修正量上限，超限退回初值 |
+| `keep_init_if_worse` | bool | `true` | 内点率反而变差时退回初值 |
+| `refine_seed` | bool | `true` | 是否做初值邻域细化 |
+| `seed_xy` / `seed_xy_step` | double | `1.5` / `0.5` | 邻域搜索 xy 幅度 / 步长（米） |
+| `seed_z` / `seed_z_step` | double | `1.5` / `0.25` | 邻域搜索 z 幅度 / 步长（米） |
+| `seed_yaw_deg` / `seed_yaw_step` | double | `6.0` / `2.0` | 邻域搜索航向幅度 / 步长（度） |
+| `seed_points` | int | `1500` | 邻域打分用的查询点数（降采样） |
+| `seed_min_gain` | double | `0.01` | 种子内点率比初值高出多少才采纳 |
+| `max_refine_shift_xy` / `max_refine_shift_z` / `max_refine_yaw_deg` | double | `1.0` / `1.0` / `3.0` | ICP 相对起点的修正量上限 |
+| `enable_fallback` | bool | `false` | 更大范围的多假设兜底（±3 m / ±2 m / ±15°，很慢） |
+| `fallback_xy` / `fallback_z` / `fallback_yaw_deg` / `fallback_keep` | | `3.0` / `2.0` / `15.0` / `2` | 兜底搜索参数 |
+| `max_queries` | int | `0` | 最多处理多少帧，0=全部（调试用） |
+| `max_candidates` | int | `4` | 每帧最多试几条回环，0=不限 |
+
+### 实测与调参建议
+
+在 campus1（1746 帧建库、40 条回环）上实测：39 条达标，达标帧平均内点率 0.82、截尾 RMSE
+0.10~0.16 m，相对回环初值的修正量 0.3~1.9 m，单帧约 3.5 s（含建子图、估法向、邻域细化、
+ICP），建图 6~8 s。
+
+但不要把这个指标当成精度：消融显示内点率从初值 0.253 提到 0.799 里，**+0.52 来自邻域网格
+细化，FRICP 只贡献 +0.02**（40 条里只有 4 条是它给出的解）；而且两个相距 4.44 m 的解内点率
+也能打平（0.613 vs 0.598）。换用独立口径（静止段 34 帧的位姿抖动）量，当前输出精度是
+**0.2~0.5 m 量级**，瓶颈是种子网格步长（xy 0.5 m / z 0.25 m / yaw 2°）。完整的消融表、
+评估方法与已知局限见 [docs/精度评估与局限.md](docs/精度评估与局限.md)。
+
+调参时值得注意的几点：
+
+- **回环初值本身通常已经不错**（与候选帧位姿相差中位 0.9 m），精配准要做的是"小幅纠正"
+  而不是"重新搜索"。所以 `max_refine_shift_*` 不要放宽：放宽就等于允许它滑到重复结构上
+  —— 实验里把限幅放到 30 m，40 帧全被挪了约 4.5 m，内点率反而还好看；
+- **z 是最常见的系统误差**：回环的 z 来自三角化，实测普遍偏低 0.3~0.6 m，`seed_z`
+  保持 ≥1 m 让邻域细化能纠回来；但当前输出常比初值高 0.5 m，与"候选帧 z≈0"的线索矛盾，
+  尚未定论，用前建议拿独立数据核一遍；
+- `accept_fitness` 建议按"地图覆盖率"来定：只被单侧视角覆盖的区域（园区边缘）
+  内点率天然只有 0.2~0.3，这时用 `fitness_solved`、`source`、`shift_m` 一起看比只看 `ok` 更可靠；
+- 纯点到点方法（3=RICP）在这类稀疏单帧点云上很容易被"面"上的对应带偏，
+  默认用 5=RPPL（点到面 + Welsch 鲁棒核）；
+- 想要更快的批量跑，把 `seed_xy_step` / `seed_yaw_step` 放宽（如 1.0 / 4.0）
+  或减小 `seed_points`；但这会直接抬高量化误差（步长就是当前精度的下界）。
+
 ## 点云格式
 
 | 格式 | 读取 | 写出 | 说明 |
@@ -127,11 +292,13 @@ ros2 launch fast_robust_icp fricp.launch.py \
 | 0 | ICP | 经典点到点 ICP | 否 |
 | 1 | AA_ICP | Anderson 加速的点到点 ICP | 否 |
 | 2 | FICP | 快速 ICP（固定点迭代） | 否 |
-| 3 | RICP | 鲁棒 ICP（Welsch 核 + Anderson 加速），**默认** | 否 |
+| 3 | RICP | 鲁棒 ICP（Welsch 核 + Anderson 加速），**点到点**，`fricp_node` 的默认 | 否 |
 | 4 | PPL | 点到面 ICP | 是 |
-| 5 | RPPL | 鲁棒点到面 ICP（Welsch + Gauss-Newton） | 是 |
+| 5 | RPPL | 鲁棒点到面 ICP（Welsch + Gauss-Newton），**点到面**，`fricp_reloc_node` 的默认 | 是 |
 | 6 | SparseICP | Lp 稀疏 ICP（点到点） | 否 |
 | 7 | SICPPPL | Lp 稀疏 ICP（点到面） | 是 |
+
+注意 3=RICP 在本包里是**点到点**（名字里的 R 指鲁棒核，不是点到面），需要点到面时用 4/5/7。
 
 点到面的三种方法（4/5/7）要求目标点云带法向（PLY/OBJ 里的 `nx,ny,nz`，或
 `PointCloud2` 里的 `normal_x/normal_y/normal_z` / `nx/ny/nz` 字段），缺失时会直接报错而不是崩溃。
@@ -244,6 +411,10 @@ diff <(cat /tmp/fricp_out/m3trans.txt) <(cat src/fast_robust_icp/data/res/m3tran
 fast_robust_icp/
 ├── include/fast_robust_icp/
 │   ├── registration.h        # 与 ROS 无关的核心接口
+│   ├── relocalization.h      # 回环 → 精配准 → 位姿的批处理逻辑（pose.txt / CSV 读写、
+│   │                         #   先验地图与体素、局部子图、邻域细化、质量评估与限幅）
+│   ├── normal_estimation.h   # kNN PCA 法向估计（原始 PCD 没有法向字段）
+│   ├── kdtree_index.h        # nanoflann 的轻封装（nearest / knn / radius）
 │   ├── ICP.h / FRICP.h       # 上游算法（点到点 / 点到面 / 鲁棒核 / Anderson 加速）
 │   ├── AndersonAcceleration.h / median.h / Types.h
 │   ├── io_pc.h               # 上游 PLY / OBJ 读写
@@ -251,9 +422,17 @@ fast_robust_icp/
 │   └── nanoflann.hpp         # 上游内置的 kd 树
 ├── src/
 │   ├── registration.cpp      # 缩放、去均值、初值换算、方法分派、结果还原与落盘
+│   ├── relocalization.cpp    # 回环精配准的实现
+│   ├── normal_estimation.cpp
+│   ├── kdtree_index.cpp
 │   ├── pcd_io.cpp            # PCD 解析（含 LZF 解压）与二进制 PCD 写出
-│   └── fricp_node.cpp        # ROS 2 节点（文件模式 / 话题模式、PointCloud2 互转、服务）
+│   ├── fricp_node.cpp        # ROS 2 节点（文件模式 / 话题模式、PointCloud2 互转、服务）
+│   └── fricp_reloc_node.cpp  # 重定位批处理节点（读回环 → 逐帧精配准 → 写 CSV / txt）
 ├── launch/fricp.launch.py    # 全部参数在这里声明（中文说明）
+├── launch/fricp_reloc.launch.py
+├── docs/
+│   ├── 精度评估与局限.md       # 消融、独立评估口径、当前精度上限与已知局限
+│   └── 邻域网格细化.md         # 种子搜索的原理、打分方式、代价与参数
 └── data/                     # 上游样例点云与参考结果
 ```
 

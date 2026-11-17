@@ -18,8 +18,15 @@
 ```
 
 - 位姿是 **T_world←lidar**：取 bag 里最近的 odom，用 `T_w_l = T_w_i · T_i_l` 补上
-  lidar 到 IMU 的外参（`--extrinsic` 指向 `campus.yaml` 或 FAST-LIO 的
-  `extrinsic_R/extrinsic_T`）。
+  lidar 到 IMU 的外参（`--extrinsic` 指向 `campus.yaml`，或 FAST-LIO 的
+  `extrinsic_R/extrinsic_T`；官方 `config/mid360.yaml` 那种嵌在
+  `/**/mapping: ros__parameters:` 下的写法可以直接读，外参块在 yaml 哪一层都能找到，
+  但一个文件里出现多处外参会报错让你挑一个）。
+- 不给 `--extrinsic` 时按 **MID360 典型值**处理（抄自 FAST-LIO2 的 `config/mid360.yaml`）：
+  `extrinsic_T = [-0.011, -0.02329, 0.04412]`、`extrinsic_R = I`，含义同样是
+  `p_imu = R·p_lidar + T`，和 FAST-LIO 的 `p_global = rot_i·(offset_R_L_I·p + offset_T_L_I) + pos_i`
+  同向，可直接代入、不用取反。这组值对应 mid360 内置 IMU，且 FAST-LIO 那边如果开了
+  `extrinsic_est_en`，实际用的是在线估计值，和典型值有厘米级偏差。
 - `pose.txt` 的 time 列是雷达帧 header stamp（秒）；位姿本身来自扫描结束时刻的 odom。
 - 点云按帧序号连续命名，**PCD 数与 pose 行数严格相等**（`btc_desc_get` 的循环长度取
   `pose_list.size()`，缺 PCD 会读失败跳过、导致帧号错位）。
@@ -47,6 +54,8 @@ ros2 run ros2bag_extract extract \
 
 默认输出到 `<bag 所在目录>/btc_input/<序列名>/`，序列名取 bag 文件名（`campus1`）。
 `--odom-bag` 可以给 bag 目录，也可以给另一个 `.db3`；不传时默认与 `--bag` 相同。
+`--extrinsic` 也可以直接指向 FAST-LIO 的 `config/mid360.yaml`；完全不给时用 MID360 典型值
+（`T=[-0.011, -0.02329, 0.04412]`、`R=I`），启动日志里会打印实际用的值。
 
 ### 2. 快捷测试：前半建库、后半查询
 
@@ -117,7 +126,7 @@ campus2 实测：相机帧间隔 100 ms（抖动约 ±10 ms），时间戳整体
 | `--lidar-topic` | `/livox/lidar` | 点云话题，类型必须是 `livox_ros_driver2/msg/CustomMsg` |
 | `--odom-bag` | 与 `--bag` 相同 | 里程计所在 bag |
 | `--odom-topic` | `/Odometry` | 里程计话题，类型必须是 `nav_msgs/msg/Odometry` |
-| `--extrinsic` | 空 | lidar→IMU 外参 yaml；不给则按同坐标系处理并打 WARN |
+| `--extrinsic` | 空 | lidar→IMU 外参 yaml；不给则用 MID360 典型外参（`T=[-0.011, -0.02329, 0.04412]`，`R=I`） |
 | `--sync-tol` | `0.03` | 点云与 odom 的最大时间差（秒），超过丢帧 |
 | `--every-n` | `1` | 每 N 帧取一帧 |
 | `--min-dist` | `0.0` | 相邻保留帧的最小位移（米），0 不限制 |

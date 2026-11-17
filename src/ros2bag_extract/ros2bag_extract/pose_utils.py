@@ -9,29 +9,68 @@ import yaml
 
 from .bag_reader import BagReader
 
+# FAST-LIO2 官方 config/mid360.yaml 里给的 lidar->IMU 外参，作为没给 --extrinsic
+# 时的默认值：点云按 p_imu = R * p_lidar + T 变换，与 FAST-LIO 的
+# p_global = rot_i * (offset_R_L_I * p_lidar + offset_T_L_I) + pos_i 同向。
+MID360_EXTRINSIC_R = np.array([[1.0, 0.0, 0.0],
+                               [0.0, 1.0, 0.0],
+                               [0.0, 0.0, 1.0]])
+MID360_EXTRINSIC_T = np.array([-0.011, -0.02329, 0.04412])
+
+
+def default_extrinsic():
+    """返回 MID360 典型外参 ``(R_i_l, t_i_l)`` 的副本。"""
+    return MID360_EXTRINSIC_R.copy(), MID360_EXTRINSIC_T.copy()
+
 
 def load_extrinsic(path):
     """从 yaml 读 lidar 到 IMU 的外参 ``(R_i_l, t_i_l)``。
 
-    支持两种写法：
+    支持三种写法，外参块放在哪一层都能找到：
 
     * ``campus.yaml``：``li_extrinsic: {R_i_l: [[...]], t_i_l: [...]}``
-    * FAST-LIO 配置：``extrinsic_R: [9 个数]``、``extrinsic_T: [3 个数]``
+    * FAST-LIO 扁平写法：``extrinsic_R: [9 个数]``、``extrinsic_T: [3 个数]``
+    * FAST-LIO 原始配置：上面两组键嵌在 ``/**/mapping: ros__parameters:`` 下
+      （如 ``config/mid360.yaml``）
     """
     with open(Path(path).expanduser(), 'r', encoding='utf-8') as file:
         data = yaml.safe_load(file) or {}
-    if 'li_extrinsic' in data:
-        block = data['li_extrinsic']
-        rotation = np.asarray(block['R_i_l'], dtype=np.float64)
-        translation = np.asarray(block['t_i_l'], dtype=np.float64).reshape(3)
-    elif 'extrinsic_R' in data and 'extrinsic_T' in data:
-        rotation = np.asarray(data['extrinsic_R'], dtype=np.float64).reshape(3, 3)
-        translation = np.asarray(data['extrinsic_T'], dtype=np.float64).reshape(3)
+    block = _find_extrinsic_block(path, data)
+    if 'li_extrinsic' in block:
+        inner = block['li_extrinsic'] or {}
+        rotation = np.asarray(inner['R_i_l'], dtype=np.float64)
+        translation = np.asarray(inner['t_i_l'], dtype=np.float64).reshape(3)
     else:
-        raise KeyError(f'{path} 里找不到 li_extrinsic 或 extrinsic_R/extrinsic_T')
+        rotation = np.asarray(block['extrinsic_R'], dtype=np.float64).reshape(3, 3)
+        translation = np.asarray(block['extrinsic_T'], dtype=np.float64).reshape(3)
     if rotation.shape != (3, 3):
         raise ValueError(f'{path} 的外参旋转不是 3x3：{rotation.shape}')
     return rotation, translation
+
+
+def _find_extrinsic_block(path, data):
+    """递归找出唯一的外参块，找不到或有多个候选就报错。"""
+    blocks = list(_iter_extrinsic_blocks(data))
+    if not blocks:
+        raise KeyError(f'{path} 里找不到 li_extrinsic 或 extrinsic_R/extrinsic_T')
+    if len(blocks) > 1:
+        where = '、'.join('.'.join(keys) or '<顶层>' for keys, _ in blocks)
+        raise ValueError(f'{path} 里有 {len(blocks)} 处外参（{where}），'
+                         '请只留一处，或换成单独的扁平 yaml')
+    return blocks[0][1]
+
+
+def _iter_extrinsic_blocks(node, prefix=()):
+    """深度优先遍历 yaml，产出 ``(键路径, 外参块)``。"""
+    if isinstance(node, dict):
+        if 'li_extrinsic' in node or ('extrinsic_R' in node and 'extrinsic_T' in node):
+            yield prefix, node
+            return
+        for key, value in node.items():
+            yield from _iter_extrinsic_blocks(value, prefix + (str(key),))
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            yield from _iter_extrinsic_blocks(value, prefix + (f'[{index}]',))
 
 
 def load_odometry(bag_uri, topic):

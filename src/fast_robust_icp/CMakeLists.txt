@@ -21,7 +21,12 @@ find_package(Eigen3 REQUIRED)
 find_package(OpenMP REQUIRED)
 
 ## 算法核心库：只依赖 Eigen + OpenMP，不含任何 ROS 代码，方便单独复用/测试
-add_library(fast_robust_icp_core STATIC src/registration.cpp src/pcd_io.cpp)
+add_library(fast_robust_icp_core STATIC
+    src/registration.cpp
+    src/pcd_io.cpp
+    src/kdtree_index.cpp
+    src/normal_estimation.cpp
+    src/relocalization.cpp)
 target_include_directories(fast_robust_icp_core PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:include>)
@@ -39,7 +44,15 @@ ament_target_dependencies(fricp_node
     std_srvs
 )
 
-install(TARGETS fricp_node
+## 回环结果 -> 精配准批处理节点（读 loop_result.csv，逐帧输出精配准位姿）
+add_executable(fricp_reloc_node src/fricp_reloc_node.cpp)
+target_link_libraries(fricp_reloc_node fast_robust_icp_core)
+ament_target_dependencies(fricp_reloc_node
+    rclcpp
+    rcl_interfaces
+)
+
+install(TARGETS fricp_node fricp_reloc_node
     DESTINATION lib/${PROJECT_NAME})
 install(TARGETS fast_robust_icp_core
     ARCHIVE DESTINATION lib)
