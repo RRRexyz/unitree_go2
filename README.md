@@ -192,13 +192,13 @@ ros2 run ros2bag_extract export --bag /path/to/campus2.db3 \
 | `btc_db_file` | string | `""` | 要加载的描述子数据库 |
 | `query_pcds_dir` | string | `""` | 待查询点云目录 |
 | `query_pose_file` | string | `""` | 待查询位姿文件，`no_pose` 为 true 时忽略 |
-| `no_pose` | bool | `false` | 查询帧没有位姿时置 true：按点云最大序号推导帧数，用恒等位姿，CSV 输出即查询帧在 map 系下的位姿 |
+| `no_pose` | bool | `true` | 按点云最大序号推导帧数，用恒等位姿查询，CSV 的平移和四元数给出查询帧在 map 系下的粗位姿 |
 | `skip_near_num` | int | `-1` | 候选过滤的帧号间隔，`-1` 表示沿用算法参数文件；跨序列重定位时置 `0` 关掉过滤（否则库尾 100 帧永远进不了候选） |
 | `output_csv` | string | `""` | 回环结果 CSV，留空时放在 `query_pose_file` 同目录的 `loop_result.csv`；`no_pose` 下放在 `query_pcds_dir` 的上一级 |
 
 ### 快速鲁棒 ICP 配准
 
-回环检测只能回答"当前扫描曾经在库里见过哪一帧"，还要把当前扫描对齐到对应的先验子地图，才能拿到较准的初始位姿。`fast_robust_icp` 把上游 [Fast-Robust-ICP](https://github.com/yaoyx689/Fast-Robust-ICP) 的命令行程序封装成 ROS 2 节点，**参数全部通过 `ros2 launch` 传入**，两种用法由是否给出 `source_file`/`target_file` 自动判定。
+BTC 给出回环候选和粗位姿，`fast_robust_icp` 用局部点云对齐精化该位姿。本包把上游 Fast-Robust-ICP 的命令行程序封装成 ROS 2 节点。通用节点的文件与话题模式由 `source_file` 和 `target_file` 决定。[Fast-Robust-ICP](https://github.com/yaoyx689/Fast-Robust-ICP)
 
 文件模式（读两帧点云、配准一次，把结果写到 `out_dir`）：
 
@@ -222,7 +222,7 @@ ros2 service call /fricp_node/register std_srvs/srv/Trigger "{}"
 
 默认 `method:=3`（鲁棒 ICP）；`method:=0`～`7` 可切换 ICP、AA-ICP、FICP、RICP、点到面 ICP、鲁棒点到面 ICP、SparseICP、Sparse 点到面，其中点到面（4/5/7）要求目标点云带法向。常用参数还有 `max_icp`、`stop`、`center_align`、`use_init`+`init_trans_file`、`out_dir`、`auto_register`。完整参数表、接口说明以及和上游实现的差异见 [src/fast_robust_icp/README.md](src/fast_robust_icp/README.md)，`ros2 launch fast_robust_icp fricp.launch.py --show-args` 也能直接列出全部参数。
 
-重定位批处理用 `fricp_reloc_node`：读回环结果 `loop_result.csv`，对每个查询帧在先验地图的局部子图上做一次精配准，输出 `reloc_result.csv`（位姿、内点率、修正量、来源），需要时再写每帧的 4×4 变换：
+重定位批处理用 `fricp_reloc_node`。先用上面的 BTC 查询生成带完整四元数的 `loop_result.csv`，再逐帧对齐到先验地图的局部子图。节点输出 `reloc_result.csv`（位姿、内点率、修正量、来源），也可以保存每帧的 4×4 变换。
 
 ```bash
 ros2 launch fast_robust_icp fricp_reloc.launch.py \
@@ -235,7 +235,7 @@ ros2 launch fast_robust_icp fricp_reloc.launch.py \
   save_transforms:=true
 ```
 
-campus1 上实测 40 条回环 39 条达标、单帧约 3.5 s（建图 6~8 s 一次性）。但要注意：内点率的提升主要来自回环初值邻域的网格细化，FRICP 本身只在小部分帧上起作用；当前输出的精度是 0.2~0.5 m 量级，`fitness` 只反映"落在高覆盖盆地里"，不能当作绝对精度。评估方法、消融数据和已知局限见 [src/fast_robust_icp/docs/精度评估与局限.md](src/fast_robust_icp/docs/精度评估与局限.md)。
+批量模式直接从完整 BTC 位姿开始配准。`method:=5` 为默认的鲁棒点到面 ICP，`method:=4` 为普通点到面 ICP。[接入数据流](src/fast_robust_icp/docs/BTC回环精配准接入.md) · [校园实验与评价局限](src/fast_robust_icp/docs/精度评估与局限.md)
 
 ## 内存检测
 

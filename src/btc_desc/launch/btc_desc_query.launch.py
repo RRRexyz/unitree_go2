@@ -7,7 +7,7 @@
     ros2 launch btc_desc btc_desc_query.launch.py
     ros2 launch btc_desc btc_desc_query.launch.py data_root:=/path/to/btc_input
     # 查询帧没有位姿（当重定位粗匹配用）：按点云序号推导帧数、一律用恒等位姿，
-    # 此时输出的 tx ty tz yaw 就是查询帧在 map 系下的位姿
+    # 输出平移和四元数表示查询帧在 map 系下的位姿，yaw 供诊断使用
     ros2 launch btc_desc btc_desc_query.launch.py no_pose:=true
     # 跨序列重定位（查询帧和建库不共享时间轴）时关掉帧号差过滤：
     ros2 launch btc_desc btc_desc_query.launch.py no_pose:=true skip_near_num:=0

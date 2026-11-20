@@ -1,5 +1,5 @@
 // 回环结果 -> 精配准：把 loop_result.csv 里的粗位姿当初值，用 fast_robust_icp 的
-// 鲁棒 ICP 逐帧精配准，输出精度更高的初始位姿（T_map<-lidar）。
+// 点到面 ICP 逐帧精配准，输出最终位姿（T_map<-lidar）及其质量。
 //
 // 这个文件只依赖 Eigen 与 registration.h，不含任何 ROS 代码，方便单独测试：
 //   Relocalizer reloc(options);
@@ -11,8 +11,7 @@
 //      建成一张全局点云并建 KD-tree（只做一次）；
 //   2) 每帧：以初值为中心从全局地图里裁一小块局部子图，估法向作为目标；
 //      把查询帧按初值变到 map 系、裁掉过远的点，作为源；
-//   3) 用 RICP（点到面）精配准，然后用"对全局地图的最近邻距离"评估质量；
-//   4) 质量不达标时，在初值附近做小范围多假设搜索兜底（默认 ±3 m / ±15°）。
+//   3) 从回环位姿直接做鲁棒或普通点到面 ICP，再用对全局地图的最近邻距离评估质量。
 
 #ifndef FAST_ROBUST_ICP_RELOCALIZATION_H
 #define FAST_ROBUST_ICP_RELOCALIZATION_H
@@ -34,15 +33,11 @@ namespace fast_robust_icp
 // 位姿与 CSV 读写
 // ---------------------------------------------------------------------------
 
-/// 由 x y z（米）与 yaw（度，绕 map 系 z 轴）构造 4x4 位姿 T_map<-lidar。
-/// 回环结果没有 roll/pitch，这里按"水平安装的雷达"处理。
-Eigen::Matrix4d pose_from_xyz_yaw(double x, double y, double z, double yaw_deg);
-
 /// 取 4x4 变换的 yaw（度）
 double yaw_from_matrix(const Eigen::Matrix4d & transform);
 
 /// btc_desc 回环检测输出的一行（loop_result.csv）
-/// 列：query_id,cand_id,score,tx,ty,tz,yaw
+/// 四元数 qx,qy,qz,qw 提供完整的旋转。
 struct LoopRecord
 {
   int query_id = -1;
@@ -51,13 +46,16 @@ struct LoopRecord
   double tx = 0.0;
   double ty = 0.0;
   double tz = 0.0;
-  double yaw_deg = 0.0;
+  double qx = 0.0;
+  double qy = 0.0;
+  double qz = 0.0;
+  double qw = 1.0;
 
-  /// 回环给出的位姿（语义由调用方决定：绝对位姿，或"查询帧到候选帧"的相对位姿）
-  Eigen::Matrix4d pose() const {return pose_from_xyz_yaw(tx, ty, tz, yaw_deg);}
+  /// 由平移和四元数构造位姿。坐标系由调用方指定。
+  Eigen::Matrix4d pose() const;
 };
 
-/// 读 loop_result.csv（带表头；yaw 单位为度）。空行与 # 开头的注释行会被跳过。
+/// 读带可选表头的 11 列回环文件。跳过空行与 # 注释行。
 bool read_loop_csv(
   const std::string & path,
   std::vector<LoopRecord> * records,
@@ -95,15 +93,11 @@ struct RelocResult
   double rmse_init = 0.0;             ///< 初值本身的截尾 RMSE
   double fitness_solved = 0.0;        ///< ICP 自己给出的解的内点率（限幅回退前，便于诊断滑走程度）
   double rmse_solved = 0.0;           ///< ICP 自己给出的解的截尾 RMSE
-  double fitness_seed = 0.0;          ///< 邻域细化（种子）结果的内点率，ICV 的起点
-  double rmse_seed = 0.0;             ///< 邻域细化结果的截尾 RMSE
-  std::string source = "init";        ///< 最终位姿来自哪一步：icp / seed / init
+  std::string source = "init";        ///< 最终位姿来源：icp / init
   double shift = 0.0;                 ///< 精配准相对初值的平移修正量（米）
   double shift_yaw_deg = 0.0;         ///< 精配准相对初值的航向修正量（度，带符号）
   int iterations = 0;
   double ms = 0.0;
-  bool used_fallback = false;         ///< 是否是多假设兜底找到的解
-  bool used_seed = false;             ///< 是否采用了邻域细化（种子）的结果
   std::string note;                   ///< 失败原因等附加信息
 };
 
@@ -124,9 +118,14 @@ struct RelocOptions
   int normal_k = 10;
 
   // ---- 配准 ----
-  /// 方法、迭代次数、鲁棒核等，直接复用 fast_robust_icp 的参数；
-  /// 注意 use_init 会被本模块覆盖（初值由 CSV 提供，内部按 identity 起步）。
-  RegistrationOptions registration;
+  /// 支持 PPL 和 RPPL。Relocalizer 将查询点变换到回环位姿，再从单位增量直接配准。
+  RegistrationOptions registration = [] {
+    RegistrationOptions options;
+    options.method = Method::RPPL;
+    options.max_icp = 50;
+    options.center_align = false;
+    return options;
+  }();
 
   // ---- 质量评估 ----
   /// 内点判定距离（米）
@@ -139,54 +138,20 @@ struct RelocOptions
   /// 所以门限不能按"厘米级"要求来定。
   double accept_rmse = 0.60;
 
-  // ---- 修正量限幅（防止局部极小把位姿拉到重复结构上）----
-  /// 允许的最大 xy 修正（米）。回环粗位姿本身只有米级精度，精配准只该做小修正；
-  /// 超过这个量级说明 ICP 滑到别处了，直接保留初值。
+  // ---- 修正量限幅（两组上限按每个方向取较小值）----
+  /// 相对 BTC 初值的最大 xy 修正（米）。
   double max_shift_xy = 8.0;
   /// 允许的最大 z 修正（米）
   double max_shift_z = 4.0;
   /// 允许的最大航向修正（度）
   double max_shift_yaw_deg = 25.0;
-  /// 修正后内点率反而明显变差时是否退回初值
-  bool keep_init_if_worse = true;
 
-  // ---- 精配准前的邻域细化（种子）----
-  /// 是否在跑 ICP 前，先在初值邻域做一次小范围 4 自由度搜索，用内点率挑起点。
-  /// 回环粗位姿的误差主要在 z（三角化对高度不敏感）和几度航向，
-  /// 先纠到内点率高的地方再 ICP，能显著减少滑到重复结构的概率。
-  bool refine_seed = true;
-  /// 邻域搜索的 xy 幅度（米）与步长（米）
-  double seed_xy = 1.5;
-  double seed_xy_step = 0.5;
-  /// 邻域搜索的 z 幅度（米）与步长（米）
-  double seed_z = 1.5;
-  double seed_z_step = 0.25;
-  /// 邻域搜索的航向幅度（度）与步长（度）
-  double seed_yaw_deg = 6.0;
-  double seed_yaw_step = 2.0;
-  /// 邻域打分时最多用多少个查询点（降采样，控制耗时）
-  int seed_points = 1500;
-  /// 种子内点率比初值高出这么多才采纳（避免无意义的抖动）
-  double seed_min_gain = 0.01;
-
-  // ---- ICP 相对种子的修正量限幅（精配准只做微调）----
-  /// ICP 相对起点允许的最大 xy 修正（米）。超过说明又滑到别的结构上了。
+  /// ICP 允许的最大 xy 修正（米）。
   double max_refine_shift_xy = 1.0;
-  /// ICP 相对起点允许的最大 z 修正（米）
+  /// ICP 允许的最大 z 修正（米）
   double max_refine_shift_z = 1.0;
-  /// ICP 相对起点允许的最大航向修正（度）
+  /// ICP 允许的最大航向修正（度）
   double max_refine_yaw_deg = 3.0;
-
-  // ---- 多假设兜底 ----
-  bool enable_fallback = true;
-  /// xy 方向扰动幅度（米）
-  double fallback_xy = 3.0;
-  /// z 方向扰动幅度（米）
-  double fallback_z = 2.0;
-  /// yaw 扰动幅度（度）
-  double fallback_yaw_deg = 15.0;
-  /// 粗搜后保留几个假设做完整 ICP
-  int fallback_keep = 2;
 
   // ---- 杂项 ----
   bool verbose = true;
@@ -224,9 +189,8 @@ public:
   /// 把先验地图导出成 PCD（世界系），便于外部检查/复用。
   bool save_map(const std::string & path, std::string * error = nullptr) const;
 
-  /// 只评估一个位姿的质量（不做配准）：把 query_points 按 pose 变到 map 系，
-  /// 统计落在先验地图 eval_inlier_dist 以内的点占比（fitness）与截尾 RMSE。
-  /// 便于对比"初值 / 精配准结果 / 其它来源的位姿"。
+  /// 按给定位姿把查询点变到地图系，计算内点率与截尾 RMSE。
+  /// 可用于检验远距点的对齐。
   bool evaluate_pose(
     const Eigen::Matrix3Xd & query_points,
     const Eigen::Matrix4d & pose,

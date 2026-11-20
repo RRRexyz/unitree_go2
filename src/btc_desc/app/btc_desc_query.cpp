@@ -7,6 +7,8 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+
+#include <Eigen/Geometry>
 #include <pcl/io/pcd_io.h>
 
 #include "btc.h"
@@ -192,7 +194,7 @@ int main(int argc, char **argv) {
         rclcpp::shutdown();
         return 1;
     }
-    csv << "query_id,cand_id,score,tx,ty,tz,yaw" << std::endl;
+    csv << "query_id,cand_id,score,tx,ty,tz,yaw,qx,qy,qz,qw" << std::endl;
     csv << std::fixed << std::setprecision(6);
 
     pcl::PCDReader   reader;
@@ -262,18 +264,21 @@ int main(int argc, char **argv) {
         ++valid_query_num;
 
         if (loop_result.first >= 0) {
-            // loop_transform是把查询帧变到候选帧的位姿，yaw取旋转矩阵的航向分量
+            // 库内点云已在 map 系。此变换把参与检索的查询点云变到 map 系。
+            // no_pose=true 时查询点云保持雷达系，输出即 T_map<-lidar。
             const double tx  = loop_transform.first[0];
             const double ty  = loop_transform.first[1];
             const double tz  = loop_transform.first[2];
             const double yaw = std::atan2(loop_transform.second(1, 0), loop_transform.second(0, 0)) * kRadToDeg;
+            const Eigen::Quaterniond quaternion = Eigen::Quaterniond(loop_transform.second).normalized();
             ++hit_num;
             RCLCPP_INFO_STREAM(node->get_logger(), "查询帧 " << query_id << " 命中候选帧 " << loop_result.first << "，得分 "
                                                              << loop_result.second << "，相对平移 [" << tx << ", "
                                                              << ty << ", " << tz << "]，航向差 " << yaw << " deg，耗时 "
                                                              << query_ms << " ms");
             csv << query_id << "," << loop_result.first << "," << loop_result.second << "," << tx << "," << ty << ","
-                << tz << "," << yaw << "\n";
+                << tz << "," << yaw << "," << quaternion.x() << "," << quaternion.y() << "," << quaternion.z() << ","
+                << quaternion.w() << '\n';
         }
     }
     csv.close();

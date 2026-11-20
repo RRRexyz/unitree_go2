@@ -1,6 +1,6 @@
 # 接入 FAST_LIO_LOCALIZATION 的初始化方案
 
-本文只讨论**离线初始化**：本包（`fricp_reloc_node`，邻域网格细化 + FRICP）先把查询帧的位姿算准，通过一次 `/initialpose` 交给 [HViktorTsoi/FAST_LIO_LOCALIZATION](https://github.com/HViktorTsoi/FAST_LIO_LOCALIZATION)，之后定位跟踪全部由它基于先验地图接管。**本包不进入在线链路。**
+本方案用 `fricp_reloc_node` 的六自由度结果提供一次 `/initialpose`，然后由 FAST_LIO_LOCALIZATION 用先验地图持续跟踪。仓库已验证到离线 CSV 和 4×4 矩阵输出，在线交接需按所用定位版本验收。下文的 `roslaunch` 和 `rosrun` 用于上游 ROS 1 环境。[离线数据流](BTC回环精配准接入.md) · [FAST_LIO_LOCALIZATION](https://github.com/HViktorTsoi/FAST_LIO_LOCALIZATION)
 
 ---
 
@@ -17,8 +17,8 @@
 但有三条边界必须承认：
 
 1. **一次性、且必须是"发消息那一刻"的位姿**——`global_localization` 拿到 `/initialpose` 后要结合当时的 `/Odometry` 反推 `map→odom`，给一个"几分钟前所在位置"的位姿会直接把 `map→odom` 算错（详见第五节）。
-2. **精度只需落进 ICP 收敛域，但必须落进去**——它的低频全局定位是"从当前位姿出发的 scan-to-map ICP"，本质仍是局部方法。我们实测：1 m 级初值可以，4 m 级不行。
-3. **本包的 FRICP 可以留也可以去，但不是省时间的关键**——单帧 3.5 s 里网格搜索占 2.4–3.5 s，FRICP 只占 0.4–0.6 s（见第七节）。
+2. 低频 scan-to-map ICP 需要可收敛的初值。应在目标定位版本、地图密度和对应距离参数下验证启动效果。
+3. 校园数据上已验证从 BTC 完整位姿直接做点到面配准。批量精配准默认使用鲁棒点到面（`method:=5`），也支持普通点到面（`method:=4`）。[校园评估](精度评估与局限.md)
 
 ---
 
@@ -43,29 +43,13 @@
 - 有 FOV 裁剪（`fov_rad`、`fov_far`），用于剔除视野外/过远的对应点。
 - `initialize_pose` 回调里会记录"给定位姿"与"当前 odom 位姿"，算 `T_map_to_odom`；**这就是第一节第 1 条边界的来源。**
 
-> 我方需要注意：该系统的 ICP 收敛域大致是一个"对应距离"的量级（0.3–0.5 m）+ 几度。这正是我们实测"1 m 勉强、4 m 必败"的原因。
-
 ---
 
 ## 三、我们的输入与精度预算
 
-`fricp_reloc_node` 的输出（`reloc_result.csv`）语义：
+`reloc_result.csv` 的 `x,y,z,qx,qy,qz,qw` 表示 `T_map←lidar`。地图系由 `campus1/pose.txt` 定义。输出中的 `ok`、`fitness`、`rmse` 与 `source` 可用于检查位姿来源和质量。
 
-- 位姿是 `T_map<-lidar`，**4 自由度**（x, y, z, yaw），roll = pitch = 0；
-- `map` 系 = `campus1/pose.txt` 的世界系 = FAST-LIO 建库那一次的 world 系；
-- 每帧带 `fitness`（0.3 m 内点率）、`rmse`、`source`（`seed` / `icp` / `init`）。
-
-当前实测画像（40 条回环）：
-
-| 指标 | 数值 | 对初始化的意义 |
-| --- | --- | --- |
-| 0.3 m 内点率 | 初值 0.253 → 输出 0.799（39/40 达标） | 结构上确实贴合地图 |
-| 与候选帧位姿距离 | 中位 0.91 m、均值 1.96 m；8 条 >3 m | 中位值可接受，长尾是风险 |
-| 逐帧抖动 | ~0.4 m（等于网格步长量级） | 单帧不可信，需多帧融合 |
-| 静态段一致性 | 1690→1742 期间 LIO 只走 0.063 m，我们的解散布均值 0.23 m / 最大 0.58 m | 有 ~0.2–0.6 m 随机抖动 |
-| 失败帧 | 1608 那条回环本身差 13.09 m | 必须被门限剔除 |
-
-**目标**：给 `/initialpose` 的位姿误差 ≤ 0.3 m、姿态 ≤ 2°，并且带一个"这帧可不可信"的判据。
+两种配准方法在 40 条校园命中中均有 39 条通过几何门限，38 条采用 ICP。沿途留出集相对同趟 FAST-LIO 位姿的平移和旋转误差中位数分别为鲁棒点到面的 0.0515 m、0.78°，普通点到面的 0.035 m、0.67°。在线启动成功率需用目标跟踪节点测量。[评价口径与结果](精度评估与局限.md)
 
 ---
 
@@ -75,14 +59,10 @@
 
 在**同一位置**上取 5–10 帧（查询段末尾基本静止，天然满足），各自跑一次 `fricp_reloc_node`，然后：
 
-1. 用 LIO 相对位姿把每帧结果搬到窗口首帧的 body 系：`T_i^{ref} = T_{ref}^{-1} · T_i`（LIO 相对运动的可信度我们已验证：0.72 m 位移下点云重迭率 0.915，对 identity 只有 0.451）；
-2. 剔除离群：与加权中位数距离 > 0.5 m 的帧直接丢；
-3. 平移取内点率加权平均，旋转用四元数加权平均（`w_i ∝ fitness_i`）；
-4. 输出一条 `initialpose`，附带 `fitness`、参与帧数、散布（作为协方差近似）。
-
-**收益**：随机抖动 0.4 m → 0.1–0.2 m 量级（按 1/√N 收敛，N=8、单帧 0.4 m ⇒ ~0.14 m，前提是误差独立）。
-
-**注意**：**系统性偏差不会被平均掉**。回环初值 z 有 0.3–0.6 m 的单一方向偏差，多帧平均只会把它固化成"0.5 m 的 z 误差"。这一项要么交给 FAST-LIO 首次 ICP 吸收（`max_correspondence_distance` 0.3–0.5 m 时可以），要么用地面/重力约束单独纠。
+1. 用 LIO 相对运动把各估计外推到窗口参考帧。第 i 帧对参考帧的估计为 `T_map←lidar_i · inverse(T_odom←lidar_i) · T_odom←lidar_ref`。
+2. 根据位姿散布和相对运动一致性剔除离群结果。
+3. 平移用鲁棒估计融合。对旋转统一四元数符号后再做加权融合。
+4. 生成参考时刻的初始位姿，并保留时间戳、参与帧数和散布供后续诊断。
 
 ### 方案 B（不推荐，已实测负结果）
 
@@ -98,16 +78,16 @@
 
 ---
 
-## 五、坐标系与姿态补齐（必须做，否则必错）
+## 五、坐标系与姿态
 
-1. **外参**：我们是 `T_map<-lidar`，FAST-LIO 的状态是 `T_map<-body(IMU)`。
+1. 导出的位姿是 `T_map←lidar`。当定位节点的状态对应 IMU 时，按校园外参定义转换。
 
    ```text
-   T_map<-body = T_map<-lidar · E(lidar<-body)
-   E 来自 /home/rex/data/campus/campus.yaml 的 li（当前是单位阵 + 小平移，修正量在厘米级）
+   T_map←imu = T_map←lidar · inverse(T_imu←lidar)
+   T_imu←lidar 取自 /home/rex/data/campus/campus.yaml 的 li_extrinsic
    ```
 
-2. **roll/pitch**：CSV 只有 yaw，我们输出 `Rz(yaw)`。若车体本身有 1–3° 的俯仰/横滚（地面不平、安装倾角），硬写 0 会让初值在姿态上偏几度——多数情况仍在 ICP 收敛域内，但**斜装雷达（如 mid360 侧倾安装）必须用重力方向对齐后再发**。建议：能拿到 IMU 重力方向就用；拿不到就发 0，但在协方差里放大这一项。
+2. 姿态直接使用转换后的完整四元数。命令行接口接收欧拉角时，从该四元数计算 yaw、pitch、roll。
 
 3. **协方差**：`PoseWithCovarianceStamped.covariance` 是 6×6 行主序（x, y, z, roll, pitch, yaw）。多数实现会忽略它，但填上一个诚实的值有利于后续 fusion：
 
@@ -153,30 +133,17 @@
 
 | 条件 | 阈值 | 理由 |
 | --- | --- | --- |
-| `fitness`（0.3 m 内点率） | ≥ 0.5 | 39/40 达标帧的均值 0.799，0.5 是保守下限 |
-| 修正量 `shift_m` | ≤ 2.0 m | 超过说明初值本身可疑（自由 ICP 会滑 4.5 m） |
-| 与候选帧位姿距离 | ≤ 3.0 m | 长尾（8/39 >3 m）直接不信任 |
-| `source` | `seed` 或 `icp` | `init` 表示连网格都没改善，不可用 |
-| 多帧散布 | ≤ 0.5 m | 融合后仍然散，说明该处退化 |
+| `ok` | 1 | 最终位姿通过近距几何门限 |
+| `source` | 优先 `icp` | `init` 表示保留了粗位姿，需再结合相邻帧确认 |
+| 多帧一致性 | 用于复核发出的初值 | 根据实车轨迹、地图覆盖和 LIO 相对运动设定阈值 |
 
-1608 那类（差 13 m）会被上面任意一条挡住。
+候选帧的传感器位置仅用于诊断。1608 帧在当前配置下因近距评分不足得到 `ok=0`。[低覆盖实例](精度评估与局限.md#质量门限与低覆盖实例)
 
 ---
 
-## 七、有了它的 ICP，还要不要 fricp？
+## 七、启动精配准与后续跟踪
 
-**要，但只作为离线"粗配准引导器"。**
-
-理由分三层：
-
-1. **它的 ICP 是"局部精化"，不是"全局重定位"。** 从 `max_correspondence_distance` 0.3–0.5 m 的对应距离出发，1 m 以上的初值偏差就会开始建立错误对应。我们的原始 CSV 初值中位 0.91 m、长尾 3 m 以上、z 还偏 0.5 m——直接喂进去，有相当比例的帧会收敛到错的地方，而它的失败表现是"内点比例不达标，一直不定位"，排查成本很高。
-2. **但它在锁上之后确实不需要我们。** 0.5 Hz 的 scan-to-map 会自己纠漂移，这正是它存在的意义。所以本包**不进在线链路**，只在启动时出现一次。
-3. **去掉 fricp 省不了时间。** 单帧 3.5 s 里：邻域网格 2.4–3.5 s、FRICP 0.4–0.6 s。真要提速，砍的是**网格**，不是 FRICP：
-   - 粗网格（xy 1.0 m / z 0.5 m / yaw 4°）+ FRICP：0.770（对比细网格 0.799，40 帧里 ICP 只救回 2 帧）；
-   - 只做 z 修正 + FRICP：能吃掉 0.5 m 系统偏差的一半以上；
-   - 完全不跑：回到 0.253，24/40 达标——不够用。
-
-所以推荐保留现状（细网格 + FRICP），只在**只需要能启动、不追求精度**的场合退化成粗网格。
+启动时先用 BTC 检索候选，再从完整 BTC 位姿直接做鲁棒或普通点到面精配准。交接后由定位节点持续跟踪。[BTC 回环精配准接入](BTC回环精配准接入.md)
 
 ---
 
@@ -197,8 +164,7 @@
 | --- | --- | --- |
 | 发 `initialpose` 时机器已移动 | `map→odom` 整体偏移，定位一上来就错 | 停稳再发，或用 LIO 相对位姿补偿（第五节第 6 条） |
 | 地图与初值不同源 | 整体差一个刚体变换 | 两边用同一份 `save_map()` 输出 |
-| z 系统偏差 0.3–0.6 m | 融合平均不掉；地面被压穿或悬空 | 靠首次 ICP 吸收（对应距离够大时），或用地面约束单独纠 |
-| 斜装/俯仰未对齐 | 姿态偏几度，收敛慢甚至失败 | 重力对齐后再发 |
+| 姿态或外参方向错误 | 扫描与地图出现倾斜或错层 | 核对四元数与外参变换方向 |
 | 长直街道/园区边缘（fitness 0.2–0.3） | 沿街漂移、内点比例上不去 | 该路段不依赖单次初值，改用更靠内的窗口帧 |
 | 该仓库 fork 之间实现差异 | 接口细节与你手上的代码不一致 | 上线前读一遍 `global_localization.py` 的 `initialize_pose` 与 ICP 参数 |
 
@@ -211,4 +177,4 @@
 - [HViktorTsoi/FAST_LIO_LOCALIZATION — Global Localization Module](https://deepwiki.com/HViktorTsoi/FAST_LIO_LOCALIZATION/3.2-global-localization-module)
 - [HViktorTsoi/FAST_LIO_LOCALIZATION — ROS Integration](https://deepwiki.com/HViktorTsoi/FAST_LIO_LOCALIZATION/6-ros-integration)
 - [HViktorTsoi/FAST_LIO_LOCALIZATION — Usage Guide](https://deepwiki.com/HViktorTsoi/FAST_LIO_LOCALIZATION/8-usage-guide)
-- 本包内相关文档：[精度评估与局限.md](精度评估与局限.md)、[邻域网格细化.md](邻域网格细化.md)
+- 本包内相关文档 [精度评估与局限](精度评估与局限.md) · [BTC 回环精配准接入](BTC回环精配准接入.md)

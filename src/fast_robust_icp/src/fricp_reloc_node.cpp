@@ -1,11 +1,10 @@
 // 回环结果批量精配准节点。
 //
-// 输入：btc_desc 的 loop_result.csv（每行是一条回环：query_id,cand_id,score,tx,ty,tz,yaw）
-// 目标：把每条回环给出的粗位姿当初值，用 fast_robust_icp 的鲁棒 ICP 精配准，
-//       对每个查询帧输出一个精度更高的位姿（T_map<-lidar）。
+// 输入：btc_desc 的 loop_result.csv（query_id,cand_id,score,tx,ty,tz,yaw,qx,qy,qz,qw）
+// 目标：从完整回环位姿直接做点到面 ICP，输出每帧的最终位姿（T_map<-lidar）及其质量。
 //
 // 分工：
-//   relocalization.h / .cpp  先验地图、子图裁剪、配准、质量评估、兜底（纯 C++，无 ROS）
+//   relocalization.h / .cpp  先验地图、子图裁剪、配准和质量评估（纯 C++，无 ROS）
 //   本文件                   参数声明、批处理调度、进度打印、结果落盘
 //
 // 用法（参数全部来自 launch）：
@@ -17,14 +16,11 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <cstdio>
 #include <fstream>
-#include <iomanip>
 #include <map>
-#include <sstream>
+#include <memory>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "fast_robust_icp/registration.h"
@@ -110,7 +106,7 @@ private:
 
 void FricpRelocNode::declare_parameters()
 {
-  declare<std::string>("loop_csv", "", "回环结果 CSV（btc_desc_query 的输出）");
+  declare<std::string>("loop_csv", "", "包含完整四元数的回环结果 CSV（btc_desc_query 的输出）");
   declare<std::string>("map_pcd_dir", "", "先验地图（建库序列）的 PCD 目录，文件名是 6 位序号");
   declare<std::string>("map_pose_file", "", "建库序列的 pose.txt（每行 时间戳 x y z qx qy qz qw）");
   declare<std::string>("query_pcd_dir", "", "查询帧的 PCD 目录（与 loop_csv 的 query_id 对应）");
@@ -118,8 +114,8 @@ void FricpRelocNode::declare_parameters()
   declare<std::string>("out_trans_dir", "",
     "每帧 4x4 变换 txt 的输出目录，空表示不落盘（需要 save_transforms=true）");
   declare<std::string>("csv_mode", "absolute",
-    "回环位姿语义：absolute=tx ty tz yaw 就是 T_map<-lidar；"
-    "compose=把它当成 T_cand<-query，与候选帧位姿复合得到初值");
+    "回环位姿语义：absolute=直接使用 T_map<-lidar，"
+    "compose=将 T_cand<-query 与候选帧位姿复合");
 
   declare<double>("voxel_leaf", 0.3, "先验地图体素边长（米）");
   declare<double>("submap_radius", 20.0, "局部子图半径（米）：以初值为中心裁取配准目标");
@@ -128,18 +124,14 @@ void FricpRelocNode::declare_parameters()
     "查询帧裁剪半径（米），建议略小于 submap_radius，让源点都有目标点覆盖");
   declare<int>("normal_k", 10, "法向估计的邻域点数");
 
-  declare<int>("method", 5,
-    "配准方法：0=ICP 1=AA-ICP 2=FICP 3=RICP 4=点到面ICP 5=鲁棒点到面ICP 6=SparseICP "
-    "7=Sparse点到面（默认 5=RPPL：鲁棒核 + 点到面，配合本节点自行估计的目标法向）");
-  declare<int>("max_icp", 50, "最大迭代次数");
+  declare<int>("method", static_cast<int>(options_.registration.method),
+    "配准方法：4=普通点到面 ICP，5=鲁棒点到面 ICP（默认）");
+  declare<int>("max_icp", options_.registration.max_icp, "最大迭代次数");
   declare<double>("stop", 1e-5, "收敛阈值：相邻两次变换之差的范数小于该值即停止");
   declare<int>("anderson_m", 5, "Anderson 加速度的历史窗口长度 m");
   declare<double>("nu_begin_k", 3.0, "鲁棒核起始带宽系数");
   declare<double>("nu_end_k", 1.0 / (3.0 * 1.7320508075688772), "鲁棒核终止带宽系数");
   declare<double>("nu_alpha", 0.5, "鲁棒核带宽收紧系数");
-  declare<double>("sparse_p", 0.4, "Sparse ICP 的 Lp 范数 p，取值 (0, 2)");
-  declare<bool>("center_align", true, "是否对点云去均值");
-  declare<bool>("print_energy", false, "是否逐次迭代打印能量");
   declare<bool>("verbose", true, "是否打印配准过程的中间信息");
 
   declare<double>("eval_inlier_dist", 0.3,
@@ -149,32 +141,13 @@ void FricpRelocNode::declare_parameters()
   declare<double>("accept_rmse", 0.60,
     "截尾 RMSE 门限（米）：先验地图按体素降采样，点间距本身就有 0.3 m 量级");
 
-  declare<bool>("enable_fallback", false,
-    "质量不达标时是否再做一次更大范围的局部多假设兜底（refine_seed 已覆盖，一般不用）");
-  declare<double>("fallback_xy", 3.0, "兜底搜索的 xy 扰动幅度（米）");
-  declare<double>("fallback_z", 2.0, "兜底搜索的 z 扰动幅度（米）");
-  declare<double>("fallback_yaw_deg", 15.0, "兜底搜索的 yaw 扰动幅度（度）");
-  declare<int>("fallback_keep", 2, "兜底粗搜后保留几个假设做完整 ICP");
-
   declare<double>("max_shift_xy", 8.0,
     "允许的最大 xy 修正量（米）：回环粗位姿只有米级精度，精配准超过这个幅度说明滑到重复结构上了");
   declare<double>("max_shift_z", 4.0, "允许的最大 z 修正量（米）");
   declare<double>("max_shift_yaw_deg", 25.0, "允许的最大航向修正量（度）");
-  declare<bool>("keep_init_if_worse", true, "精配准后内点率反而变差时，是否保留 CSV 初值");
-
-  declare<bool>("refine_seed", true,
-    "是否在 ICP 前先做初值邻域小范围搜索（回环粗位姿的误差主要在 z 与几度航向）");
-  declare<double>("seed_xy", 1.5, "邻域搜索的 xy 幅度（米）");
-  declare<double>("seed_xy_step", 0.5, "邻域搜索的 xy 步长（米）");
-  declare<double>("seed_z", 1.5, "邻域搜索的 z 幅度（米）");
-  declare<double>("seed_z_step", 0.25, "邻域搜索的 z 步长（米）");
-  declare<double>("seed_yaw_deg", 6.0, "邻域搜索的航向幅度（度）");
-  declare<double>("seed_yaw_step", 2.0, "邻域搜索的航向步长（度）");
-  declare<int>("seed_points", 1500, "邻域搜索打分时最多使用的查询点数");
-  declare<double>("seed_min_gain", 0.01, "种子内点率比初值高出多少才采纳");
 
   declare<double>("max_refine_shift_xy", 1.0,
-    "ICP 相对起点允许的最大 xy 修正（米），超过就保留邻域细化结果");
+    "ICP 相对起点允许的最大 xy 修正（米），超限时保留配准起点");
   declare<double>("max_refine_shift_z", 1.0, "ICP 相对起点允许的最大 z 修正（米）");
   declare<double>("max_refine_yaw_deg", 3.0, "ICP 相对起点允许的最大航向修正（度）");
 
@@ -204,26 +177,9 @@ void FricpRelocNode::load_parameters()
   options_.accept_fitness = get_parameter("accept_fitness").as_double();
   options_.accept_rmse = get_parameter("accept_rmse").as_double();
 
-  options_.enable_fallback = get_parameter("enable_fallback").as_bool();
-  options_.fallback_xy = get_parameter("fallback_xy").as_double();
-  options_.fallback_z = get_parameter("fallback_z").as_double();
-  options_.fallback_yaw_deg = get_parameter("fallback_yaw_deg").as_double();
-  options_.fallback_keep = static_cast<int>(get_parameter("fallback_keep").as_int());
-
   options_.max_shift_xy = get_parameter("max_shift_xy").as_double();
   options_.max_shift_z = get_parameter("max_shift_z").as_double();
   options_.max_shift_yaw_deg = get_parameter("max_shift_yaw_deg").as_double();
-  options_.keep_init_if_worse = get_parameter("keep_init_if_worse").as_bool();
-
-  options_.refine_seed = get_parameter("refine_seed").as_bool();
-  options_.seed_xy = get_parameter("seed_xy").as_double();
-  options_.seed_xy_step = get_parameter("seed_xy_step").as_double();
-  options_.seed_z = get_parameter("seed_z").as_double();
-  options_.seed_z_step = get_parameter("seed_z_step").as_double();
-  options_.seed_yaw_deg = get_parameter("seed_yaw_deg").as_double();
-  options_.seed_yaw_step = get_parameter("seed_yaw_step").as_double();
-  options_.seed_points = static_cast<int>(get_parameter("seed_points").as_int());
-  options_.seed_min_gain = get_parameter("seed_min_gain").as_double();
 
   options_.max_refine_shift_xy = get_parameter("max_refine_shift_xy").as_double();
   options_.max_refine_shift_z = get_parameter("max_refine_shift_z").as_double();
@@ -234,29 +190,18 @@ void FricpRelocNode::load_parameters()
   save_transforms_ = get_parameter("save_transforms").as_bool();
 
   RegistrationOptions & registration = options_.registration;
-  registration.method = Method::RPPL;
-  const int method_value = static_cast<int>(get_parameter("method").as_int());
-  if (!method_from_int(method_value, &registration.method)) {
-    RCLCPP_WARN(get_logger(), "参数 method=%d 不在 0~7 之间，改用默认的 RPPL", method_value);
-    registration.method = Method::RPPL;
-  }
   registration.max_icp = static_cast<int>(get_parameter("max_icp").as_int());
   registration.stop = get_parameter("stop").as_double();
   registration.anderson_m = static_cast<int>(get_parameter("anderson_m").as_int());
   registration.nu_begin_k = get_parameter("nu_begin_k").as_double();
   registration.nu_end_k = get_parameter("nu_end_k").as_double();
   registration.nu_alpha = get_parameter("nu_alpha").as_double();
-  registration.sparse_p = get_parameter("sparse_p").as_double();
-  registration.center_align = get_parameter("center_align").as_bool();
-  registration.print_energy = get_parameter("print_energy").as_bool();
   registration.verbose = get_parameter("verbose").as_bool();
   options_.verbose = get_parameter("verbose").as_bool();
 }
 
 Eigen::Matrix4d FricpRelocNode::initial_pose(const LoopRecord & record, int map_frame_count) const
 {
-  static const Eigen::Matrix4d kIdentity = Eigen::Matrix4d::Identity();
-
   if (csv_mode_ != "compose") {
     return record.pose();
   }
@@ -287,6 +232,12 @@ int FricpRelocNode::run()
       csv_mode_.c_str());
     return 1;
   }
+  const auto method = get_parameter("method").as_int();
+  if (method != static_cast<int>(Method::PPL) && method != static_cast<int>(Method::RPPL)) {
+    RCLCPP_ERROR(get_logger(), "参数 method 必须为 4 或 5，实际为 %s", std::to_string(method).c_str());
+    return 1;
+  }
+  options_.registration.method = static_cast<Method>(method);
   if (options_.voxel_leaf <= 0.0 || options_.submap_radius <= 0.0 ||
     options_.source_radius <= 0.0)
   {
@@ -342,7 +293,7 @@ int FricpRelocNode::run()
   const double map_seconds =
     std::chrono::duration<double>(std::chrono::steady_clock::now() - map_begin).count();
   RCLCPP_INFO(
-    get_logger(), "先验地图就绪：%zu 点（体素 %.2f m），耗时 %.2f s；配准方法 %s",
+    get_logger(), "先验地图就绪：%zu 点（体素 %.2f m），耗时 %.2f s，配准方法 %s",
     relocalizer.map_point_count(), options_.voxel_leaf, map_seconds,
     method_name(options_.registration.method));
 
@@ -364,7 +315,7 @@ int FricpRelocNode::run()
   int missing_count = 0;   ///< 查询点云读不到
   double fitness_sum = 0.0;
   double ms_sum = 0.0;
-  int fallback_count = 0;
+  int icp_count = 0;
 
   const int total = static_cast<int>(query_order.size());
   for (int index = 0; index < total; ++index) {
@@ -410,16 +361,13 @@ int FricpRelocNode::run()
           get_logger(), "查询帧 %d / 候选 %d 配准失败：%s", record.query_id, record.cand_id,
           reloc_error.c_str());
         // 失败时也留一条记录：位姿退回初值，ok=0
-        RelocResult fallback_result;
-        fallback_result.query_id = record.query_id;
-        fallback_result.cand_id = record.cand_id;
-        fallback_result.score = record.score;
-        fallback_result.init = init;
-        fallback_result.transform = init;
-        fallback_result.ok = false;
-        fallback_result.note = reloc_error;
         if (!has_best) {
-          best = fallback_result;
+          best.query_id = record.query_id;
+          best.cand_id = record.cand_id;
+          best.score = record.score;
+          best.init = init;
+          best.transform = init;
+          best.note = reloc_error;
           has_best = true;
         }
         continue;
@@ -462,19 +410,13 @@ int FricpRelocNode::run()
     } else {
       ++bad_count;
     }
-    if (best.used_fallback) {
-      ++fallback_count;
+    if (best.source == "icp") {
+      ++icp_count;
     }
     fitness_sum += best.fitness;
     ms_sum += best.ms;
 
-    std::string suffix;
-    if (best.used_fallback) {
-      suffix += "（兜底）";
-    }
-    if (!best.note.empty()) {
-      suffix += "（" + best.note + "）";
-    }
+    const std::string suffix = best.note.empty() ? "" : "（" + best.note + "）";
 
     RCLCPP_INFO(
       get_logger(),
@@ -496,9 +438,9 @@ int FricpRelocNode::run()
 
   RCLCPP_INFO(
     get_logger(),
-    "完成：%d/%d 帧出结果（成功 %d，未达门限 %d，兜底 %d，全部候选失败 %d，"
+    "完成：%d/%d 帧出结果（成功 %d，未达门限 %d，采用 ICP %d，全部候选失败 %d，"
     "读点云失败 %d），平均内点率 %.3f，平均 %.0f ms/帧，总耗时 %.1f s",
-    done, total, ok_count, bad_count, fallback_count, skipped_count, missing_count,
+    done, total, ok_count, bad_count, icp_count, skipped_count, missing_count,
     average_fitness, average_ms, seconds);
   RCLCPP_INFO(get_logger(), "结果已写入 %s", output_csv_.c_str());
 
