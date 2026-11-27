@@ -2,7 +2,7 @@
 
 输入是最小数据集三件套（与 btc_desc 的约定一致）：
 
-  <data_root>/campus1/velodyne/*.pcd + pose.txt   建库序列，即"先验地图"
+  map_pcd_file 指定 map 系全局 PCD，或从 map_pcd_dir 和 map_pose_file 拼接先验地图
   <data_root>/campus1_query/velodyne/*.pcd        查询序列
   <data_root>/campus1_query/loop_result.csv       btc_desc_query 输出的回环
 
@@ -16,6 +16,9 @@
       output_csv:=/home/rex/data/campus/btc_input/campus1_query/reloc_result.csv \\
       out_trans_dir:=/home/rex/data/campus/btc_input/campus1_query/reloc_trans \\
       save_transforms:=true
+
+使用全局 PCD 且 csv_mode=absolute 时，用 map_pcd_file:=/path/to/global.pcd
+替换示例中的 map_pcd_dir 和 map_pose_file。csv_mode=compose 还需要候选帧的位姿文件。
 
 处理流程（每帧）：
   1. 先验地图只建一次（体素降采样 + 全局 KD-tree）；
@@ -41,6 +44,7 @@ PARAMETERS = [
     # ---- 输入输出 ----
     ("loop_csv", "", str,
      "btc_desc_query 输出的回环 CSV，必须包含完整四元数 qx,qy,qz,qw"),
+    ("map_pcd_file", "", str, "map 系下的全局 PCD，提供时优先作为先验地图"),
     ("map_pcd_dir", "", str, "先验地图（建库序列）的 PCD 目录，文件名是 6 位序号"),
     ("map_pose_file", "", str, "建库序列的 pose.txt（每行 时间戳 x y z qx qy qz qw）"),
     ("query_pcd_dir", "", str, "查询帧 PCD 目录，与 loop_csv 的 query_id 对应"),
@@ -134,14 +138,18 @@ def _launch_setup(context, *args, **kwargs):
             return _fail(str(error))
 
     # ---- 必填项 ----
-    for name in ("loop_csv", "map_pcd_dir", "map_pose_file", "query_pcd_dir", "output_csv"):
+    for name in ("loop_csv", "query_pcd_dir", "output_csv"):
         if not values[name]:
             return _fail(f"参数 {name} 不能为空")
+    if not values["map_pcd_file"] and not (values["map_pcd_dir"] and values["map_pose_file"]):
+        return _fail("请提供 map_pcd_file，或同时提供 map_pcd_dir 和 map_pose_file")
 
     # ---- 取值范围校验 ----
     if values["csv_mode"] not in ("absolute", "compose"):
         return _fail(
             f"参数 csv_mode 只能是 absolute 或 compose，实际为 {values['csv_mode']}")
+    if values["csv_mode"] == "compose" and not values["map_pose_file"]:
+        return _fail("csv_mode=compose 需要 map_pose_file 提供候选帧位姿")
     if values["voxel_leaf"] <= 0.0:
         return _fail("参数 voxel_leaf 必须大于 0")
     if values["submap_radius"] <= 0.0 or values["submap_z_half"] <= 0.0:
@@ -194,8 +202,9 @@ def _launch_setup(context, *args, **kwargs):
         arguments=["--ros-args", "--log-level", values["log_level"]],
     )
 
+    map_source = values["map_pcd_file"] or values["map_pcd_dir"]
     LOGGER.info(
-        f"启动 fricp_reloc_node：回环 {values['loop_csv']}，先验地图 {values['map_pcd_dir']}，"
+        f"启动 fricp_reloc_node：回环 {values['loop_csv']}，先验地图 {map_source}，"
         f"csv_mode={values['csv_mode']}，method={values['method']}，"
         f"体素 {values['voxel_leaf']:g} m，子图半径 {values['submap_radius']:g} m，"
         f"输出 {values['output_csv']}")

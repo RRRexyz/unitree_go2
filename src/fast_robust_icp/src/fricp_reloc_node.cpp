@@ -11,6 +11,7 @@
 //   ros2 launch fast_robust_icp fricp_reloc.launch.py \
 //       loop_csv:=... map_pcd_dir:=... map_pose_file:=... \
 //       query_pcd_dir:=... output_csv:=...
+// 全局地图可通过 map_pcd_file:=... 直接传入。
 
 #include <rclcpp/rclcpp.hpp>
 
@@ -88,6 +89,7 @@ private:
 
   // ---- 参数成员 ----
   std::string loop_csv_;
+  std::string map_pcd_file_;
   std::string map_pcd_dir_;
   std::string map_pose_file_;
   std::string query_pcd_dir_;
@@ -107,6 +109,7 @@ private:
 void FricpRelocNode::declare_parameters()
 {
   declare<std::string>("loop_csv", "", "包含完整四元数的回环结果 CSV（btc_desc_query 的输出）");
+  declare<std::string>("map_pcd_file", "", "map 系下的全局 PCD，提供时优先作为先验地图");
   declare<std::string>("map_pcd_dir", "", "先验地图（建库序列）的 PCD 目录，文件名是 6 位序号");
   declare<std::string>("map_pose_file", "", "建库序列的 pose.txt（每行 时间戳 x y z qx qy qz qw）");
   declare<std::string>("query_pcd_dir", "", "查询帧的 PCD 目录（与 loop_csv 的 query_id 对应）");
@@ -159,6 +162,7 @@ void FricpRelocNode::declare_parameters()
 void FricpRelocNode::load_parameters()
 {
   loop_csv_ = get_parameter("loop_csv").as_string();
+  map_pcd_file_ = get_parameter("map_pcd_file").as_string();
   map_pcd_dir_ = get_parameter("map_pcd_dir").as_string();
   map_pose_file_ = get_parameter("map_pose_file").as_string();
   query_pcd_dir_ = get_parameter("query_pcd_dir").as_string();
@@ -219,17 +223,22 @@ Eigen::Matrix4d FricpRelocNode::initial_pose(const LoopRecord & record, int map_
 
 int FricpRelocNode::run()
 {
-  if (loop_csv_.empty() || map_pcd_dir_.empty() || map_pose_file_.empty() ||
-    query_pcd_dir_.empty() || output_csv_.empty())
-  {
-    RCLCPP_ERROR(
-      get_logger(),
-      "缺少必需参数：loop_csv / map_pcd_dir / map_pose_file / query_pcd_dir / output_csv");
+  const bool use_global_map = !map_pcd_file_.empty();
+  if (loop_csv_.empty() || query_pcd_dir_.empty() || output_csv_.empty()) {
+    RCLCPP_ERROR(get_logger(), "缺少必需参数 loop_csv / query_pcd_dir / output_csv");
+    return 1;
+  }
+  if (!use_global_map && (map_pcd_dir_.empty() || map_pose_file_.empty())) {
+    RCLCPP_ERROR(get_logger(), "请提供 map_pcd_file，或同时提供 map_pcd_dir 和 map_pose_file");
     return 1;
   }
   if (csv_mode_ != "absolute" && csv_mode_ != "compose") {
     RCLCPP_ERROR(get_logger(), "参数 csv_mode 只能是 absolute 或 compose，实际为 '%s'",
       csv_mode_.c_str());
+    return 1;
+  }
+  if (csv_mode_ == "compose" && map_pose_file_.empty()) {
+    RCLCPP_ERROR(get_logger(), "csv_mode=compose 需要 map_pose_file 提供候选帧位姿");
     return 1;
   }
   const auto method = get_parameter("method").as_int();
@@ -286,7 +295,13 @@ int FricpRelocNode::run()
   // ---- 先验地图 ----
   const auto map_begin = std::chrono::steady_clock::now();
   Relocalizer relocalizer(options_);
-  if (!relocalizer.build_map(map_pcd_dir_, map_pose_file_, &error)) {
+  if (use_global_map) {
+    RCLCPP_INFO(get_logger(), "从全局 PCD 加载先验地图 %s", map_pcd_file_.c_str());
+  }
+  const bool map_loaded = use_global_map ?
+    relocalizer.load_map(map_pcd_file_, &error) :
+    relocalizer.build_map(map_pcd_dir_, map_pose_file_, &error);
+  if (!map_loaded) {
     RCLCPP_ERROR(get_logger(), "%s", error.c_str());
     return 1;
   }

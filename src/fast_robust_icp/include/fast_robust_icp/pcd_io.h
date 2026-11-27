@@ -23,7 +23,7 @@
 namespace fast_robust_icp
 {
 
-/// 读取 PCD 文件。法向/颜色不存在时对应矩阵为 3 x 0。
+/// 读取 PCD 文件。可用 nullptr 跳过法向或颜色。缺失的字段输出 3 x 0 矩阵。
 bool read_pcd_file(
   const std::string & filename,
   Eigen::Matrix3Xd * vertices,

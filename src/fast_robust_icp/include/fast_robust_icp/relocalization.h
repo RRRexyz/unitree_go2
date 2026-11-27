@@ -7,8 +7,8 @@
 //   reloc.relocalize(query_points, init_pose, &result, &error);
 //
 // 整体流程：
-//   1) 先验地图：读 campus1/velodyne + pose.txt，按位姿变到 map 系后体素降采样，
-//      建成一张全局点云并建 KD-tree（只做一次）；
+//   1) 先验地图：按位姿拼接建库帧，或直接读一份 map 系下的全局 PCD。
+//      体素降采样后建 KD-tree（只做一次）；
 //   2) 每帧：以初值为中心从全局地图里裁一小块局部子图，估法向作为目标；
 //      把查询帧按初值变到 map 系、裁掉过远的点，作为源；
 //   3) 从回环位姿直接做鲁棒或普通点到面 ICP，再用对全局地图的最近邻距离评估质量。
@@ -178,12 +178,15 @@ public:
     const std::string & pose_file,
     std::string * error);
 
+  /// 加载 map 系下的全局 PCD（单位为米），体素降采样并建立 KD-tree。
+  bool load_map(const std::string & pcd_file, std::string * error);
+
   bool map_ready() const;
 
   /// 全局地图点数（体素降采样之后）
   std::size_t map_point_count() const;
 
-  /// 先验地图点（世界系，3xN）。调用 build_map() 之后有效。
+  /// 先验地图点（世界系，3xN）。成功加载或构建地图后有效。
   const Eigen::Matrix3Xd & map_points() const;
 
   /// 把先验地图导出成 PCD（世界系），便于外部检查/复用。

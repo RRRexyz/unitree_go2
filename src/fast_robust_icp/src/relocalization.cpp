@@ -152,6 +152,30 @@ struct VoxelAccumulator
   int count = 0;
 };
 
+using MapVoxels = std::unordered_map<std::int64_t, VoxelAccumulator>;
+
+void accumulate_voxels(
+  const Eigen::Matrix3Xd & world, double inverse_leaf, MapVoxels & voxels)
+{
+  for (Eigen::Index i = 0; i < world.cols(); ++i) {
+    const double x = world(0, i);
+    const double y = world(1, i);
+    const double z = world(2, i);
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+      continue;
+    }
+    const std::int64_t key = voxel_key(
+      static_cast<int>(std::floor(x * inverse_leaf)),
+      static_cast<int>(std::floor(y * inverse_leaf)),
+      static_cast<int>(std::floor(z * inverse_leaf)));
+    VoxelAccumulator & accumulator = voxels[key];
+    accumulator.x += x;
+    accumulator.y += y;
+    accumulator.z += z;
+    accumulator.count += 1;
+  }
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -445,6 +469,8 @@ struct Relocalizer::Impl
 
   /// 先验地图 + 全局 KD-tree（只建一次）
   bool build_map(const std::string & pcd_dir, const std::string & pose_file, std::string * error);
+  bool load_map(const std::string & pcd_file, std::string * error);
+  void index_map_voxels(const MapVoxels & voxels);
 
   /// 从全局地图裁一块以 center 为中心、半径 radius、z 半高 z_half 的局部子图
   Eigen::Matrix3Xd crop_map(
@@ -454,7 +480,6 @@ struct Relocalizer::Impl
   void evaluate(const Eigen::Matrix3Xd & points, double * fitness, double * rmse) const;
 
   RelocOptions options;
-  std::vector<Eigen::Matrix4d> map_poses;
   Eigen::Matrix3Xd map_points;
   std::unique_ptr<KdTreeIndex> map_index;
 };
@@ -464,6 +489,7 @@ bool Relocalizer::Impl::build_map(
   const std::string & pose_file,
   std::string * error)
 {
+  std::vector<Eigen::Matrix4d> map_poses;
   if (!read_pose_file(pose_file, &map_poses, error)) {
     return false;
   }
@@ -471,7 +497,7 @@ bool Relocalizer::Impl::build_map(
   const double leaf = std::max(options.voxel_leaf, 1e-3);
   const double inverse_leaf = 1.0 / leaf;
 
-  std::unordered_map<std::int64_t, VoxelAccumulator> voxels;
+  MapVoxels voxels;
   voxels.reserve(1 << 20);
 
   const int total = static_cast<int>(map_poses.size());
@@ -494,27 +520,10 @@ bool Relocalizer::Impl::build_map(
     }
 
     // 传感器系 -> map 系
-    Eigen::Matrix3Xd world = map_poses[static_cast<std::size_t>(index)].block<3, 3>(0, 0) *
-      points;
-    world.colwise() += map_poses[static_cast<std::size_t>(index)].block<3, 1>(0, 3);
-
-    for (int i = 0; i < world.cols(); ++i) {
-      const double x = world(0, i);
-      const double y = world(1, i);
-      const double z = world(2, i);
-      if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
-        continue;
-      }
-      const std::int64_t key = voxel_key(
-        static_cast<int>(std::floor(x * inverse_leaf)),
-        static_cast<int>(std::floor(y * inverse_leaf)),
-        static_cast<int>(std::floor(z * inverse_leaf)));
-      VoxelAccumulator & accumulator = voxels[key];
-      accumulator.x += x;
-      accumulator.y += y;
-      accumulator.z += z;
-      accumulator.count += 1;
-    }
+    const Eigen::Matrix4d & pose = map_poses[static_cast<std::size_t>(index)];
+    Eigen::Matrix3Xd world = pose.block<3, 3>(0, 0) * points;
+    world.colwise() += pose.block<3, 1>(0, 3);
+    accumulate_voxels(world, inverse_leaf, voxels);
     ++used;
 
     if (options.verbose && (index + 1) % 200 == 0) {
@@ -530,26 +539,47 @@ bool Relocalizer::Impl::build_map(
     return false;
   }
 
-  map_points.resize(3, static_cast<int>(voxels.size()));
-  int column = 0;
-  for (std::unordered_map<std::int64_t, VoxelAccumulator>::const_iterator it = voxels.begin();
-    it != voxels.end(); ++it)
-  {
-    const VoxelAccumulator & accumulator = it->second;
-    const double count = static_cast<double>(accumulator.count);
-    map_points(0, column) = accumulator.x / count;
-    map_points(1, column) = accumulator.y / count;
-    map_points(2, column) = accumulator.z / count;
-    ++column;
-  }
-
-  map_index.reset(new KdTreeIndex(map_points));
+  index_map_voxels(voxels);
 
   if (options.verbose) {
     std::cout << "先验地图: " << used << " 帧（缺失 " << missing << " 帧），体素 "
               << leaf << " m，降采样后 " << map_points.cols() << " 点" << std::endl;
   }
   return true;
+}
+
+bool Relocalizer::Impl::load_map(const std::string & pcd_file, std::string * error)
+{
+  MapVoxels voxels;
+  {
+    Eigen::Matrix3Xd world;
+    if (!read_pcd_file(pcd_file, &world, nullptr, nullptr, error)) {
+      return false;
+    }
+
+    const double leaf = std::max(options.voxel_leaf, 1e-3);
+    voxels.reserve(1 << 20);
+    accumulate_voxels(world, 1.0 / leaf, voxels);
+  }
+
+  index_map_voxels(voxels);
+  return true;
+}
+
+void Relocalizer::Impl::index_map_voxels(const MapVoxels & voxels)
+{
+  map_index.reset();
+  map_points.resize(3, static_cast<Eigen::Index>(voxels.size()));
+  Eigen::Index column = 0;
+  for (const auto & voxel : voxels) {
+    const VoxelAccumulator & accumulator = voxel.second;
+    const double count = static_cast<double>(accumulator.count);
+    map_points(0, column) = accumulator.x / count;
+    map_points(1, column) = accumulator.y / count;
+    map_points(2, column) = accumulator.z / count;
+    ++column;
+  }
+  map_index.reset(new KdTreeIndex(map_points));
 }
 
 Eigen::Matrix3Xd Relocalizer::Impl::crop_map(
@@ -654,6 +684,11 @@ bool Relocalizer::build_map(
   return impl_->build_map(pcd_dir, pose_file, error);
 }
 
+bool Relocalizer::load_map(const std::string & pcd_file, std::string * error)
+{
+  return impl_->load_map(pcd_file, error);
+}
+
 bool Relocalizer::map_ready() const
 {
   return impl_->map_index != nullptr;
@@ -669,7 +704,7 @@ bool Relocalizer::save_map(const std::string & path, std::string * error) const
 {
   if (impl_->map_points.cols() == 0) {
     if (error != nullptr) {
-      *error = "先验地图还是空的，先调用 build_map()";
+      *error = "先验地图还是空的，先调用 build_map() 或 load_map()";
     }
     return false;
   }
@@ -752,7 +787,7 @@ bool Relocalizer::relocalize(
   }
   if (!impl_->map_index) {
     if (error != nullptr) {
-      *error = "先验地图还没构建，先调用 build_map()";
+      *error = "先验地图未就绪，先调用 build_map() 或 load_map()";
     }
     return false;
   }

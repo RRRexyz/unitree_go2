@@ -16,7 +16,8 @@ flowchart LR
     db --> btc["btc_desc_query"]
     query --> btc
     btc --> loop["loop_result.csv"]
-    map --> reloc["fricp_reloc_node"]
+    map -->|按帧拼接| reloc["fricp_reloc_node"]
+    global["FAST-LIO2 全局 PCD"] -->|直接加载| reloc
     query --> reloc
     loop --> reloc
     reloc --> result["reloc_result.csv + 可选 4×4 矩阵"]
@@ -26,7 +27,7 @@ flowchart LR
 
 1. `ros2bag_extract` 按点云时间戳找最近的里程计样本，默认容差为 30 ms。它将外参右乘到里程计位姿，得到 `T_map←lidar = T_map←imu · T_imu←lidar`。输出的 `pose.txt` 每行是 `timestamp x y z qx qy qz qw`，行序对应同编号的雷达系 PCD。校园数据的建库段在 `campus1`，查询段在 `campus1_query`。[提取工具文档](../../ros2bag_extract/README.md)
 2. `btc_desc_get_node` 先用建库位姿把扫描变换到地图系，再建立 BTC 描述子库。以 `no_pose:=true` 查询时，BTC 在原始雷达系点云上生成描述子，输出将该点云变换到地图系的粗位姿。CSV 的 `query_id` 对应查询目录下的 `%06d.pcd`，`cand_id` 是命中的库帧编号。[BTC 输入规范](../../btc_desc/docs/输入数据最小规范.md)
-3. 精配准启动时按建库位姿拼接地图，并默认以 0.3 m 体素降采样和建立 KD-tree。每条命中用 BTC 初值的平移裁取局部地图并估计法向。将查询雷达系中 20 m 内的源点按初值 `T_BTC` 变换到地图系，从单位增量开始配准，得到 `T_map←lidar = ΔT_icp · T_BTC`。[配准实现](../src/relocalization.cpp)
+3. 精配准启动时加载 map 系下的全局 PCD，或按建库位姿拼接地图。两条入口都默认用 0.3 m 体素降采样后建立 KD-tree。每条命中用 BTC 初值的平移裁取局部地图并估计法向。将查询雷达系中 20 m 内的源点按初值 `T_BTC` 变换到地图系，从单位增量开始配准，得到 `T_map←lidar = ΔT_icp · T_BTC`。[配准实现](../src/relocalization.cpp)
 4. ICP 相对 BTC 初值的修正默认限于 xy 合量 1 m、z 方向 1 m、航向 3°。超限或内点率比初值下降超过 0.01 时保留初值。最终位姿根据全局体素图上的内点率和截尾 RMSE 判定是否达标，默认要求 0.3 m 内点率至少 0.25，距离最小 70% 点的截尾 RMSE 至多 0.60 m。[结果与参数](../README.md#重定位精配准fricp_reloc_node)
 
 ## 回环 CSV 格式
@@ -73,6 +74,20 @@ OMP_NUM_THREADS=2 ros2 launch fast_robust_icp fricp_reloc.launch.py \
 ```
 
 `skip_near_num:=-1` 沿用配置文件里的时间邻近过滤。建库与查询来自独立采集序列时，使用 `skip_near_num:=0`。运行普通点到面方案时，在精配准命令中追加 `method:=4`，并为 `output_csv` 和 `out_trans_dir` 指定单独的路径。
+
+## 使用全局 PCD
+
+`map_pcd_file` 指定地图坐标系下的全局 PCD，坐标单位为米，须与 BTC 粗位姿共用坐标系。例如，使用同次 FAST-LIO2 建图导出的 PCD 和 `/Odometry` 生成的 BTC 建库位姿。
+
+```bash
+OMP_NUM_THREADS=2 ros2 launch fast_robust_icp fricp_reloc.launch.py \
+  "loop_csv:=$FRICP_RUN/loop_result.csv" \
+  "map_pcd_file:=/path/to/scans.pcd" \
+  "query_pcd_dir:=$CAMPUS_ROOT/campus1_query/velodyne" \
+  "output_csv:=$FRICP_RUN/reloc_from_global.csv"
+```
+
+默认 `csv_mode:=absolute` 直接使用 BTC 的地图系位姿，先验地图只需提供 `map_pcd_file`。同时设置文件和目录时优先使用文件。省略 `map_pcd_file` 时，由 `map_pcd_dir` 和 `map_pose_file` 按帧拼接。使用 `csv_mode:=compose` 时，两条入口都需要 `map_pose_file` 提供与 `cand_id` 对应的建库位姿。
 
 ## 位姿输出与下游交接
 

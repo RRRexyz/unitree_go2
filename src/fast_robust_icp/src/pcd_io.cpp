@@ -428,8 +428,12 @@ bool read_pcd_file(
   std::string local_error;
   std::string * err = error != nullptr ? error : &local_error;
   vertices->resize(3, 0);
-  normals->resize(3, 0);
-  colors->resize(3, 0);
+  if (normals != nullptr) {
+    normals->resize(3, 0);
+  }
+  if (colors != nullptr) {
+    colors->resize(3, 0);
+  }
 
   std::ifstream input(filename, std::ios::binary);
   if (!input.is_open()) {
@@ -460,9 +464,9 @@ bool read_pcd_file(
   const int inx = find_field(header.fields, {"normal_x", "nx"});
   const int iny = find_field(header.fields, {"normal_y", "ny"});
   const int inz = find_field(header.fields, {"normal_z", "nz"});
-  const bool has_normals = inx >= 0 && iny >= 0 && inz >= 0;
+  const bool has_normals = normals != nullptr && inx >= 0 && iny >= 0 && inz >= 0;
 
-  int icolor = find_field(header.fields, {"rgb", "rgba"});
+  int icolor = colors != nullptr ? find_field(header.fields, {"rgb", "rgba"}) : -1;
   if (icolor >= 0 && (header.fields[static_cast<std::size_t>(icolor)].size != 4 ||
     header.fields[static_cast<std::size_t>(icolor)].count != 1))
   {
@@ -471,7 +475,9 @@ bool read_pcd_file(
   const int ired = find_field(header.fields, {"r"});
   const int igreen = find_field(header.fields, {"g"});
   const int iblue = find_field(header.fields, {"b"});
-  const bool has_split_colors = icolor < 0 && ired >= 0 && igreen >= 0 && iblue >= 0;
+  const bool has_split_colors =
+    colors != nullptr && icolor < 0 && ired >= 0 && igreen >= 0 && iblue >= 0;
+  const bool has_colors = icolor >= 0 || has_split_colors;
 
   const std::size_t points = header.points;
   const std::size_t point_step = header.point_step;
@@ -561,9 +567,10 @@ bool read_pcd_file(
     }
   }
 
-  Eigen::Matrix3Xd points_matrix(3, static_cast<Eigen::Index>(points));
-  Eigen::Matrix3Xd normals_matrix(3, static_cast<Eigen::Index>(points));
-  Eigen::Matrix3Xd colors_matrix(3, static_cast<Eigen::Index>(points));
+  const auto point_capacity = static_cast<Eigen::Index>(points);
+  Eigen::Matrix3Xd points_matrix(3, point_capacity);
+  Eigen::Matrix3Xd normals_matrix(3, has_normals ? point_capacity : 0);
+  Eigen::Matrix3Xd colors_matrix(3, has_colors ? point_capacity : 0);
   Eigen::Index valid = 0;
 
   for (std::size_t p = 0; p < points; ++p) {
@@ -604,14 +611,14 @@ bool read_pcd_file(
   }
 
   points_matrix.conservativeResize(3, valid);
-  *vertices = points_matrix;
+  vertices->swap(points_matrix);
   if (has_normals) {
     normals_matrix.conservativeResize(3, valid);
-    *normals = normals_matrix;
+    normals->swap(normals_matrix);
   }
-  if (icolor >= 0 || has_split_colors) {
+  if (has_colors) {
     colors_matrix.conservativeResize(3, valid);
-    *colors = colors_matrix;
+    colors->swap(colors_matrix);
   }
   return true;
 }

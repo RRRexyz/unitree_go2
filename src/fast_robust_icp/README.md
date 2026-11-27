@@ -110,6 +110,8 @@ ros2 launch fast_robust_icp fricp.launch.py --show-args
 
 `loop_result.csv` 的列是 `query_id,cand_id,score,tx,ty,tz,yaw,qx,qy,qz,qw`。精配准要求完整四元数，`yaw` 为诊断字段。`no_pose:=true` 的 BTC 结果直接给出 `T_map←lidar`，使用默认的 `csv_mode:=absolute`。对于语义为 `T_cand←query` 的外部回环，用 `csv_mode:=compose` 与候选帧位姿复合。
 
+已有 FAST-LIO2 全局地图时，可用 `map_pcd_file` 指定同一地图坐标系下的 PCD。该参数优先于按帧拼接入口。`csv_mode:=compose` 使用 `map_pose_file` 提供候选帧位姿。[全局 PCD 运行示例](docs/BTC回环精配准接入.md#使用全局-pcd)
+
 ### 运行
 
 用 BTC 查询生成含四元数的 `loop_result.csv` 后运行批处理。[完整运行示例](docs/BTC回环精配准接入.md#校园数据运行示例)
@@ -130,9 +132,7 @@ ros2 launch fast_robust_icp fricp_reloc.launch.py \
 
 ### 每帧做了什么
 
-1. **建先验地图**：把建库序列每帧点云按 `pose.txt` 变到 map 系，按 `voxel_leaf`
-   （默认 0.3 m）体素降采样，整图建一棵 KD-tree（本仓库数据 1746 帧 → 约 103 万点，
-   建图 6~8 s）；
+1. **准备先验地图**。直接读 map 系下的全局 PCD，或把建库序列的帧按 `pose.txt` 变换到 map 系。两条入口都按 `voxel_leaf`（默认 0.3 m）做体素降采样，并为整图建立 KD-tree。校园示例按帧拼接 1746 帧，建图约 6～8 s，得到约 103 万个地图点。
 2. **裁局部子图**：以回环初值为中心裁半径 `submap_radius` 的地图点，用 `normal_k`
    邻域 PCA 现估法向（原始 PCD 只有 xyz，没有法向字段）；
 3. **应用初值**。按 BTC 的平移和四元数把查询点变换到地图系。
@@ -169,8 +169,9 @@ ros2 launch fast_robust_icp fricp_reloc.launch.py \
 | 参数 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `loop_csv` | string | `""` | 回环结果 CSV（必填） |
-| `map_pcd_dir` | string | `""` | 先验地图 PCD 目录（必填） |
-| `map_pose_file` | string | `""` | 建库序列 pose.txt（必填） |
+| `map_pcd_file` | string | `""` | map 系下的全局 PCD 路径，非空时优先使用 |
+| `map_pcd_dir` | string | `""` | 建库序列 PCD 目录。使用按帧拼接时必填 |
+| `map_pose_file` | string | `""` | 建库序列 pose.txt。按帧拼接或 `csv_mode:=compose` 时必填 |
 | `query_pcd_dir` | string | `""` | 查询帧 PCD 目录（必填） |
 | `output_csv` | string | `""` | 结果 CSV（必填） |
 | `out_trans_dir` | string | `""` | 每帧变换 txt 输出目录 |
