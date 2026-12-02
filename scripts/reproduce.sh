@@ -16,7 +16,7 @@ ros2 run btc_desc btc_desc_query_node --ros-args \
 
 OMP_NUM_THREADS=2 ros2 launch fast_robust_icp fricp_reloc.launch.py \
   "loop_csv:=$FRICP_RUN/loop_result.csv" \
-  "map_pcd_file:=/home/rex/project/unitree_go2/src/FAST_LIO/PCD/scans.pcd" \
+  "map_pcd_file:=/home/rex/project/unitree_go2/src/FAST_LIO/PCD/campus1.pcd" \
   "query_pcd_dir:=$CAMPUS_ROOT/campus1_query/velodyne" \
   "output_csv:=$FRICP_RUN/reloc_result.csv" \
   "out_trans_dir:=$FRICP_RUN/reloc_trans" save_transforms:=true
