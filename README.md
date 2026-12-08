@@ -78,6 +78,22 @@ ros2 launch fast_lio mapping.launch.py
 
 `mapping.launch.py` 默认加载 `config/mid360.yaml`，可用 `config_file:=avia.yaml` 切换雷达型号（可选 `avia`、`horizon`、`mid360`、`ouster64`、`velodyne`），加 `rviz:=false` 可关闭 RViz。
 
+建图结束并加载工作区环境后，可以用 0.2 米体素合并 `scans_1.pcd`、`scans_2.pcd` 等分片，缩小地图文件。
+
+```bash
+ros2 run fast_lio merge_pcd src/FAST_LIO/PCD --include-tail --voxel-size 0.2
+```
+
+本次建图也生成了 `scans.pcd` 时，用 `--include-tail` 一起合并。体素边长越大，地图通常越小。下采样时，每个体素保留最先读到的有效点及其原始字段，跳过坐标包含 `NaN` 或无穷值的点。`--voxel-size` 默认是 `0`，用于全量合并。
+
+省略输出路径时，地图保存为输入目录下的 `merged_map.pcd`。可以用第二个位置参数或 ROS 2 的 `output_file` 参数指定其他输出路径。输出路径需指向新文件。
+
+```bash
+ros2 run fast_lio merge_pcd --ros-args \
+  -p input_dir:=src/FAST_LIO/PCD \
+  -p include_tail:=true -p voxel_size:=0.2
+```
+
 ### BTC 描述子建库与回环查询
 
 两个节点都是一次性批处理：跑完提取/查询就自己退出，不需要 `spin`，也不会订阅或发布任何话题。

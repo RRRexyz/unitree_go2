@@ -21,15 +21,48 @@ find_package(ament_cmake REQUIRED)
 # further dependencies manually.
 # find_package(<dependency> REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(nav_msgs REQUIRED)
+find_package(sensor_msgs REQUIRED)
+find_package(Eigen3 REQUIRED)
+find_package(tf2_eigen REQUIRED)
+find_package(tf2_ros REQUIRED)
+find_package(PCL REQUIRED COMPONENTS common io filters)
+find_package(geometry_msgs REQUIRED)
+find_package(OpenMP REQUIRED)
+find_package(fast_robust_icp REQUIRED)
 
-add_executable(prior_map_localization
+include_directories(include/prior_map_localization)
+
+add_executable(prior_map_localization_node
   src/main.cpp
+  src/localization_node.cpp
+  src/global_localization.cpp
 )
-ament_target_dependencies(prior_map_localization
+ament_target_dependencies(prior_map_localization_node
   rclcpp
+  nav_msgs
+  sensor_msgs
+  geometry_msgs
+  tf2_eigen
+  tf2_ros
+  fast_robust_icp
+)
+target_link_libraries(prior_map_localization_node 
+  ${PCL_LIBRARIES} 
+  Eigen3::Eigen
+  OpenMP::OpenMP_CXX
+)
+target_compile_definitions(prior_map_localization_node PRIVATE
+    PROJECT_ROOT_DIR="${PROJECT_SOURCE_DIR}"
 )
 
-install(TARGETS prior_map_localization DESTINATION lib/${PROJECT_NAME})
+install(
+  TARGETS prior_map_localization_node 
+  DESTINATION lib/${PROJECT_NAME})
+install(
+  DIRECTORY launch config
+  DESTINATION share/${PROJECT_NAME}
+)
 
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)

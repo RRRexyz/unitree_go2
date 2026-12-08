@@ -1,0 +1,11 @@
+prior_map_localization_node:
+    ros__parameters:
+        # 输入话题
+        odometry_topic: "/Odometry"
+        pointcloud_topic: "/cloud_registered"
+        # 地图坐标系下的 body 位姿 (body->map)，默认解析为 /initialpose
+        initial_pose_topic: "/initialpose"
+
+        # 先验地图
+        map_frame: "map"
+        prior_map_path: "src/FAST_LIO/PCD/map.pcd" 

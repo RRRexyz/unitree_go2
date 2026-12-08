@@ -1,0 +1,6 @@
+[[overrides]]
+include = ["src/FAST_LIO/scripts/merge_pcd.py"]
+
+[overrides.rules]
+# Newer NumPy stubs or an active ROS 2 environment can make these suppressions unnecessary.
+unused-ignore-comment = "ignore"

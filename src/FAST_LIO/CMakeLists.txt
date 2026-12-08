@@ -124,6 +124,11 @@ install(TARGETS fastlio_mapping
   DESTINATION lib/${PROJECT_NAME}
 )
 
+install(PROGRAMS scripts/merge_pcd.py
+  DESTINATION lib/${PROJECT_NAME}
+  RENAME merge_pcd
+)
+
 install(
   DIRECTORY config launch rviz
   DESTINATION share/${PROJECT_NAME}
