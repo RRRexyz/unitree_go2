@@ -14,7 +14,7 @@ from typing import Sequence, Tuple
 
 COPY_BYTES = 8 * 1024 * 1024
 CHUNK_NAME = re.compile(r"scans_(\d+)\.pcd")
-DEFAULT_OUTPUT_NAME = "merged_map.pcd"
+DEFAULT_OUTPUT_NAME = "map.pcd"
 XYZ_TYPE_SIZES = {b"F": (4, 8), b"I": (1, 2, 4, 8), b"U": (1, 2, 4, 8)}
 
 

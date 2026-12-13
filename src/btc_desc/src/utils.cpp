@@ -1,8 +1,8 @@
 #include "utils.h"
 
-void load_pose_with_time(const std::string &                                       pose_file,
+void load_pose_with_time(const std::string                                        &pose_file,
                          std::vector<std::pair<Eigen::Vector3d, Eigen::Matrix3d>> &pose_list,
-                         std::vector<double> &                                     time_list) {
+                         std::vector<double>                                      &time_list) {
     time_list.clear();
     pose_list.clear();
     std::ifstream               fin(pose_file);
@@ -41,9 +41,9 @@ void load_pose_with_time(const std::string &                                    
     }
 }
 
-void load_cu_pose_with_time(const std::string &                                       pose_file,
+void load_cu_pose_with_time(const std::string                                        &pose_file,
                             std::vector<std::pair<Eigen::Vector3d, Eigen::Matrix3d>> &pose_list,
-                            std::vector<double> &                                     time_list) {
+                            std::vector<double>                                      &time_list) {
     time_list.clear();
     pose_list.clear();
     std::ifstream                fin(pose_file);
@@ -84,9 +84,9 @@ void load_cu_pose_with_time(const std::string &                                 
     }
 }
 
-void load_pose_with_frame(const std::string &                                       pose_file,
+void load_pose_with_frame(const std::string                                        &pose_file,
                           std::vector<std::pair<Eigen::Vector3d, Eigen::Matrix3d>> &pose_list,
-                          std::vector<int> &                                        frame_number_list) {
+                          std::vector<int>                                         &frame_number_list) {
     frame_number_list.clear();
     pose_list.clear();
     std::ifstream                fin(pose_file);
@@ -127,9 +127,9 @@ void load_pose_with_frame(const std::string &                                   
     }
 }
 
-void load_evo_pose_with_time(const std::string &                                       pose_file,
+void load_evo_pose_with_time(const std::string                                        &pose_file,
                              std::vector<std::pair<Eigen::Vector3d, Eigen::Matrix3d>> &pose_list,
-                             std::vector<double> &                                     time_list) {
+                             std::vector<double>                                      &time_list) {
     time_list.clear();
     pose_list.clear();
     std::ifstream               fin(pose_file);

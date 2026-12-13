@@ -26,10 +26,15 @@ find_package(sensor_msgs REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(tf2_eigen REQUIRED)
 find_package(tf2_ros REQUIRED)
+find_package(pcl_conversions REQUIRED)
 find_package(PCL REQUIRED COMPONENTS common io filters)
 find_package(geometry_msgs REQUIRED)
 find_package(OpenMP REQUIRED)
 find_package(fast_robust_icp REQUIRED)
+find_package(pluginlib REQUIRED)
+find_package(Qt5 REQUIRED COMPONENTS Widgets)
+find_package(rviz_common REQUIRED)
+find_package(rviz_rendering REQUIRED)
 
 include_directories(include/prior_map_localization)
 
@@ -56,9 +61,19 @@ target_compile_definitions(prior_map_localization_node PRIVATE
     PROJECT_ROOT_DIR="${PROJECT_SOURCE_DIR}"
 )
 
+add_executable(prior_map_display src/prior_map_display.cpp)
+ament_target_dependencies(prior_map_display rclcpp sensor_msgs pcl_conversions)
+target_link_libraries(prior_map_display ${PCL_LIBRARIES})
+
+add_library(robot_pose_display SHARED src/robot_pose_display.cpp)
+ament_target_dependencies(robot_pose_display nav_msgs pluginlib rviz_common rviz_rendering)
+target_link_libraries(robot_pose_display Qt5::Widgets)
+pluginlib_export_plugin_description_file(rviz_common rviz_plugins.xml)
+
 install(
-  TARGETS prior_map_localization_node 
+  TARGETS prior_map_localization_node prior_map_display
   DESTINATION lib/${PROJECT_NAME})
+install(TARGETS robot_pose_display LIBRARY DESTINATION lib)
 install(
   DIRECTORY launch config
   DESTINATION share/${PROJECT_NAME}

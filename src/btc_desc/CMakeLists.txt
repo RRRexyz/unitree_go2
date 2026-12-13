@@ -39,12 +39,21 @@ endif()
 ## ROS2 依赖
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
+find_package(builtin_interfaces REQUIRED)
+find_package(sensor_msgs REQUIRED)
+find_package(nav_msgs REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(diagnostic_msgs REQUIRED)
+find_package(pcl_conversions REQUIRED)
+find_package(fast_robust_icp REQUIRED)
 
 ## 系统依赖
 find_package(Eigen3 REQUIRED)
 find_package(PCL REQUIRED)
 find_package(OpenCV REQUIRED)
 find_package(Ceres REQUIRED)
+find_package(OpenMP REQUIRED)
+find_package(Threads REQUIRED)
 
 set(BTC_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -58,12 +67,9 @@ add_library(utils_lib STATIC src/utils.cpp)
 target_include_directories(utils_lib PUBLIC ${BTC_INCLUDE_DIRS})
 target_link_libraries(utils_lib PUBLIC ${PCL_LIBRARIES} Eigen3::Eigen)
 
-add_executable(btc_desc_get_node
-    app/btc_desc_get.cpp
-    src/btc.cpp
-)
-target_include_directories(btc_desc_get_node PRIVATE ${BTC_INCLUDE_DIRS})
-target_link_libraries(btc_desc_get_node
+add_library(btc_core STATIC src/btc.cpp)
+target_include_directories(btc_core PUBLIC ${BTC_INCLUDE_DIRS})
+target_link_libraries(btc_core PUBLIC
     utils_lib
     rclcpp::rclcpp
     ${PCL_LIBRARIES}
@@ -72,22 +78,23 @@ target_link_libraries(btc_desc_get_node
     tbb
 )
 
-add_executable(btc_desc_query_node
-    app/btc_desc_query.cpp
-    src/btc.cpp
+add_executable(btc_desc_get_node app/btc_desc_get.cpp)
+add_executable(btc_desc_query_node app/btc_desc_query.cpp)
+target_link_libraries(btc_desc_get_node PRIVATE btc_core)
+target_link_libraries(btc_desc_query_node PRIVATE btc_core)
+
+add_library(btc_relocalizer STATIC src/btc_relocalizer.cpp)
+ament_target_dependencies(btc_relocalizer
+    builtin_interfaces sensor_msgs nav_msgs geometry_msgs fast_robust_icp
 )
-target_include_directories(btc_desc_query_node PRIVATE ${BTC_INCLUDE_DIRS})
-target_link_libraries(btc_desc_query_node
-    utils_lib
-    rclcpp::rclcpp
-    ${PCL_LIBRARIES}
-    ${OpenCV_LIBS}
-    ${CERES_LIBRARIES}
-    tbb
-)
+target_link_libraries(btc_relocalizer btc_core Eigen3::Eigen OpenMP::OpenMP_CXX Threads::Threads)
+
+add_executable(btc_relocalization_node app/btc_relocalization_node.cpp)
+ament_target_dependencies(btc_relocalization_node rclcpp diagnostic_msgs)
+target_link_libraries(btc_relocalization_node btc_relocalizer)
 
 # ROS2 的 ros2 run 只认 install 空间，必须把可执行文件装到 lib/<pkg> 下
-install(TARGETS btc_desc_get_node btc_desc_query_node
+install(TARGETS btc_desc_get_node btc_desc_query_node btc_relocalization_node
     RUNTIME DESTINATION lib/${PROJECT_NAME}
 )
 
@@ -95,5 +102,13 @@ install(TARGETS btc_desc_get_node btc_desc_query_node
 install(DIRECTORY launch config
     DESTINATION share/${PROJECT_NAME}
 )
+
+if(BUILD_TESTING)
+    find_package(ament_cmake_gtest REQUIRED)
+    ament_add_gtest(test_btc_query test/test_btc_query.cpp)
+    target_link_libraries(test_btc_query btc_core)
+    ament_add_gtest(test_relocalizer test/test_relocalizer.cpp)
+    target_link_libraries(test_relocalizer btc_relocalizer)
+endif()
 
 ament_package()

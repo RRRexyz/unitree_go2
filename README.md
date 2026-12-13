@@ -143,7 +143,7 @@ ros2 run btc_desc btc_desc_get_node --ros-args \
 
 #### 从 rosbag2 数据包生成输入数据
 
-`ros2bag_extract` 从 ROS 2 db3 包（雷达只支持 Livox `CustomMsg`）提取上面这种目录：PCD 帧与 `pose.txt` 逐帧对齐，位姿来自 FAST-LIO 的 `/Odometry`，并乘上雷达-IMU 外参：
+`ros2bag_extract` 从 ROS 2 db3 包中自动识别 Livox `CustomMsg` 和 `sensor_msgs/msg/PointCloud2`。输出的 PCD 帧与 `pose.txt` 逐帧对齐，位姿来自 FAST-LIO 的 `/Odometry`，并乘上雷达-IMU 外参。
 
 ```bash
 # 全序列抽取，输出 <out>/<name>/{velodyne/000000.pcd …, pose.txt}

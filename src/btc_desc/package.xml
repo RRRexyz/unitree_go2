@@ -12,11 +12,25 @@
 
   <!-- 运行时/编译期依赖：只保留源码里真正用到的 -->
   <depend>rclcpp</depend>
+  <depend>builtin_interfaces</depend>
+  <depend>sensor_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>diagnostic_msgs</depend>
+  <depend>pcl_conversions</depend>
+  <depend>fast_robust_icp</depend>
   <depend>eigen</depend>
   <depend>libpcl-all-dev</depend>
   <depend>libopencv-dev</depend>
   <depend>libceres-dev</depend>
   <depend>libtbb-dev</depend>
+
+  <exec_depend>ament_index_python</exec_depend>
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <test_depend>ament_cmake_gtest</test_depend>
+  <test_depend>rclpy</test_depend>
+  <test_depend>tf2_msgs</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

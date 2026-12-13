@@ -3,7 +3,6 @@
 #include <rclcpp/rclcpp.hpp>
 #include "common.hpp"
 #include <Eigen/Geometry>
-#include <geometry_msgs/msg/transform_stamped.hpp>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -55,9 +54,9 @@ private:
     std::optional<OdometrySample> initial_odom_before_;
     std::optional<OdometrySample> initial_odom_after_;
 
-    PendingFrames                                       pending_frames_;
-    std::optional<OdometrySample>                       latest_odometry_;
-    std::optional<geometry_msgs::msg::TransformStamped> last_map_odom_tf_;
+    PendingFrames                pending_frames_;
+    std::optional<OdometrySample> latest_odometry_;
+    std::optional<OdomType>       last_localization_;
 
     // 订阅回调与配准回调共享同步帧和最近一次有效的地图校正。
     std::mutex                               localization_mutex_;

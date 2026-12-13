@@ -1,0 +1,7 @@
+<library path="robot_pose_display">
+  <class name="prior_map_localization/RobotPose"
+         type="prior_map_localization::RobotPoseDisplay"
+         base_class_type="rviz_common::Display">
+    <description>Shows the robot pose over the surrounding point clouds.</description>
+  </class>
+</library>

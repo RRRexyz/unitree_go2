@@ -37,7 +37,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument(
             'data_root',
-            default_value='/home/rex/data/campus/btc_input',
+            default_value='/home/rex/data/go2/btc_input',
             description='数据集根目录，下面按 <序列名>/velodyne、<序列名>/pose.txt 组织',
         ),
         DeclareLaunchArgument(
@@ -56,9 +56,9 @@ def generate_launch_description():
             parameters=[{
                 'cloud_overlap_thr': 0.5,
                 'setting_path': os.path.join(pkg_share, 'config', 'config_outdoor.yaml'),
-                'pcds_dir': PathJoinSubstitution([data_root, 'campus1', 'velodyne']),
-                'pose_file': PathJoinSubstitution([data_root, 'campus1', 'pose.txt']),
-                'btc_db_file': PathJoinSubstitution([data_root, 'campus1', 'btc_db.bin']),
+                'pcds_dir': PathJoinSubstitution([data_root, 'map', 'velodyne']),
+                'pose_file': PathJoinSubstitution([data_root, 'map', 'pose.txt']),
+                'btc_db_file': PathJoinSubstitution([data_root, 'map', 'btc_db.bin']),
                 'force_rebuild': force_rebuild,
             }],
         ),

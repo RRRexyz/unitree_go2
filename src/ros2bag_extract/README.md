@@ -4,6 +4,14 @@
 另外提供 `export` 子命令，按帧导出**时间对齐的点云 + 图像**。
 不依赖 `rosbag2_py`，也不需要 bag 目录里的 `metadata.yaml`，直接读 `.db3`。
 
+`extract`、`quicktest` 和 `export` 都会自动识别 `livox_ros_driver2/msg/CustomMsg`
+和 `sensor_msgs/msg/PointCloud2`。两种点云都用 `header.stamp` 对齐时间。
+如果话题名是 `/livox/lidar`，原命令可以直接使用。其他话题用 `--lidar-topic` 指定。
+
+`PointCloud2` 需要 `x`、`y`、`z` 三个数值标量字段。程序按字段偏移、字节序、
+点和行的步长读取坐标，按行展开多行点云，输出 float32 XYZ。强度、线号和逐点时间等
+附加字段不会写入 PCD。
+
 ## 提取内容
 
 输出目录与 `btc_desc` 的 launch 约定一致：
@@ -53,6 +61,7 @@ ros2 run ros2bag_extract extract \
 ```
 
 默认输出到 `<bag 所在目录>/btc_input/<序列名>/`，序列名取 bag 文件名（`campus1`）。
+旧版报错后留下的空输出目录可直接复用。如果目录里已有文件，默认停止以免覆盖。
 `--odom-bag` 可以给 bag 目录，也可以给另一个 `.db3`；不传时默认与 `--bag` 相同。
 `--extrinsic` 也可以直接指向 FAST-LIO 的 `config/mid360.yaml`；完全不给时用 MID360 典型值
 （`T=[-0.011, -0.02329, 0.04412]`、`R=I`），启动日志里会打印实际用的值。
@@ -123,7 +132,7 @@ campus2 实测：相机帧间隔 100 ms（抖动约 ±10 ms），时间戳整体
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--bag` | 必填 | `.db3` 文件或含单个 `.db3` 的目录 |
-| `--lidar-topic` | `/livox/lidar` | 点云话题，类型必须是 `livox_ros_driver2/msg/CustomMsg` |
+| `--lidar-topic` | `/livox/lidar` | 点云话题，自动识别 `livox_ros_driver2/msg/CustomMsg` 或 `sensor_msgs/msg/PointCloud2` |
 | `--odom-bag` | 与 `--bag` 相同 | 里程计所在 bag |
 | `--odom-topic` | `/Odometry` | 里程计话题，类型必须是 `nav_msgs/msg/Odometry` |
 | `--extrinsic` | 空 | lidar→IMU 外参 yaml；不给则用 MID360 典型外参（`T=[-0.011, -0.02329, 0.04412]`，`R=I`） |
@@ -158,7 +167,7 @@ campus2 实测：相机帧间隔 100 ms（抖动约 ±10 ms），时间戳整体
 
 ## 限制
 
-- 点云只支持 Livox `CustomMsg`（工作在 lidar 系原始点，不做运动补偿）。
+- 点云应在 lidar 坐标系下。提取时保持输入坐标，不做坐标系转换或运动补偿。
 - `export` 的图像只支持 `CompressedImage` 且必须是 JPEG 编码（直接落盘原始字节，不解码）。
   5 MP 相机约 1.9 MB/帧，全量导出会比点云大一个量级。
 - 每个 bag 只支持单个 `.db3`；多分片请先合并。

@@ -38,7 +38,9 @@ from .pose_utils import (
     quat_to_matrix,
 )
 
-LIDAR_MSG_TYPE = 'livox_ros_driver2/msg/CustomMsg'
+CUSTOM_MSG_TYPE = 'livox_ros_driver2/msg/CustomMsg'
+POINT_CLOUD2_TYPE = 'sensor_msgs/msg/PointCloud2'
+LIDAR_TYPES = f'{CUSTOM_MSG_TYPE} 或 {POINT_CLOUD2_TYPE}'
 IMAGE_MSG_TYPE = 'sensor_msgs/msg/CompressedImage'
 
 
@@ -86,7 +88,7 @@ def _parse_args(mode, argv):
             description='从 ROS 2 bag 导出时间对齐的点云（PCD）与图像（JPEG）')
         parser.add_argument('--bag', required=True, help='.db3 文件或 bag 目录')
         parser.add_argument('--lidar-topic', default='/livox/lidar',
-                            help='点云话题，类型必须是 livox_ros_driver2/msg/CustomMsg')
+                            help=f'点云话题，自动识别 {LIDAR_TYPES}')
         parser.add_argument('--image-topic', default='/camera/image/compressed',
                             help='图像话题，类型必须是 sensor_msgs/msg/CompressedImage（JPEG）')
         parser.add_argument('--sync-tol', type=float, default=0.03,
@@ -113,7 +115,7 @@ def _parse_args(mode, argv):
         description='从 ROS 2 bag 提取 BTC 回环检测输入（PCD + pose.txt）')
     parser.add_argument('--bag', required=True, help='.db3 文件或 bag 目录')
     parser.add_argument('--lidar-topic', default='/livox/lidar',
-                        help='点云话题，类型必须是 livox_ros_driver2/msg/CustomMsg')
+                        help=f'点云话题，自动识别 {LIDAR_TYPES}')
     parser.add_argument('--odom-bag', default='', help='里程计所在 bag，默认与 --bag 相同')
     parser.add_argument('--odom-topic', default='/Odometry',
                         help='里程计话题，类型必须是 nav_msgs/msg/Odometry')
@@ -146,6 +148,41 @@ def _parse_args(mode, argv):
     return args
 
 
+def _lidar_parser(bag, topic):
+    """按话题类型选择解析器，两种点云都用 header.stamp 做时间对齐。"""
+    type_name = bag.type_of(topic)
+    if type_name == CUSTOM_MSG_TYPE:
+        return parse_custom_msg
+    if type_name == POINT_CLOUD2_TYPE:
+        from .point_cloud2 import parse_point_cloud2
+        return parse_point_cloud2
+    raise ValueError(f'{topic} 的类型是 {type_name}，本包支持 {LIDAR_TYPES}')
+
+
+def _empty_output(target_dir, subdirs):
+    """允许复用旧版类型检查失败时留下的空目录，拒绝文件和符号链接。"""
+    if target_dir.is_symlink() or not target_dir.is_dir():
+        return False
+    for path in target_dir.iterdir():
+        if path.name not in subdirs or path.is_symlink() or not path.is_dir():
+            return False
+        if any(path.iterdir()):
+            return False
+    return True
+
+
+def _prepare_output(target_dir, force, *, with_images=False):
+    """话题类型检查通过后再创建或覆盖输出目录。"""
+    subdirs = ('velodyne', 'image') if with_images else ('velodyne',)
+    if target_dir.exists():
+        if force:
+            shutil.rmtree(target_dir)
+        elif not _empty_output(target_dir, subdirs):
+            raise ValueError(f'{target_dir} 已存在，加 --force 覆盖，或用 --out/--name 换位置')
+    for name in subdirs:
+        (target_dir / name).mkdir(parents=True, exist_ok=True)
+
+
 def extract(args):
     """按参数提取一个序列，返回 ``(out_root, name, 帧数)``。"""
     bag_path = Path(args.bag).expanduser()
@@ -173,11 +210,6 @@ def extract(args):
 
     target_dir = out_root / name
     velodyne_dir = target_dir / 'velodyne'
-    if target_dir.exists():
-        if not args.force:
-            raise ValueError(f'{target_dir} 已存在，加 --force 覆盖，或用 --out/--name 换位置')
-        shutil.rmtree(target_dir)
-    velodyne_dir.mkdir(parents=True)
 
     pose_lines = []
     kept = 0
@@ -191,10 +223,8 @@ def extract(args):
     start = time.time()
 
     with BagReader(bag_path) as bag:
-        type_name = bag.type_of(args.lidar_topic)
-        if type_name != LIDAR_MSG_TYPE:
-            raise ValueError(f'{args.lidar_topic} 的类型是 {type_name}，'
-                             f'本包只支持 {LIDAR_MSG_TYPE}')
+        parse_cloud = _lidar_parser(bag, args.lidar_topic)
+        _prepare_output(target_dir, args.force)
         total = bag.count(args.lidar_topic)
         limit = total if not args.max_frames else min(total, args.max_frames)
         _log(f'点云 {args.lidar_topic}：{total} 帧，本次处理 {limit} 帧')
@@ -205,7 +235,7 @@ def extract(args):
                 frame_index += 1
                 continue
             frame_index += 1
-            cloud = parse_custom_msg(blob)
+            cloud = parse_cloud(blob)
 
             index = nearest_index(odom_stamps, cloud.stamp_ns)
             if index < 0 or abs(int(odom_stamps[index]) - cloud.stamp_ns) > tolerance_ns:
@@ -263,12 +293,6 @@ def export(args):
     target_dir = out_root / name
     velodyne_dir = target_dir / 'velodyne'
     image_dir = target_dir / 'image'
-    if target_dir.exists():
-        if not args.force:
-            raise ValueError(f'{target_dir} 已存在，加 --force 覆盖，或用 --out/--name 换位置')
-        shutil.rmtree(target_dir)
-    velodyne_dir.mkdir(parents=True)
-    image_dir.mkdir()
 
     rows = ['index,lidar_stamp,image_stamp,dt_ms,points']
     kept = 0
@@ -280,10 +304,7 @@ def export(args):
     start = time.time()
 
     with BagReader(bag_path) as bag:
-        type_name = bag.type_of(args.lidar_topic)
-        if type_name != LIDAR_MSG_TYPE:
-            raise ValueError(f'{args.lidar_topic} 的类型是 {type_name}，'
-                             f'本包只支持 {LIDAR_MSG_TYPE}')
+        parse_cloud = _lidar_parser(bag, args.lidar_topic)
         image_type = bag.type_of(args.image_topic)
         if image_type != IMAGE_MSG_TYPE:
             raise ValueError(f'{args.image_topic} 的类型是 {image_type}，'
@@ -296,6 +317,7 @@ def export(args):
             image_stamps.append(stamp)
         if not image_stamps:
             raise ValueError(f'{args.image_topic} 里没有消息')
+        _prepare_output(target_dir, args.force, with_images=True)
         image_stamps_ns = np.asarray(image_stamps, dtype=np.int64)
         _log(f'图像 {args.image_topic}：{len(image_ids)} 帧，'
              f'{_format_stamp(image_stamps[0])} .. {_format_stamp(image_stamps[-1])}')
@@ -310,7 +332,7 @@ def export(args):
                 frame_index += 1
                 continue
             frame_index += 1
-            cloud = parse_custom_msg(blob)
+            cloud = parse_cloud(blob)
 
             position = int(np.searchsorted(image_stamps_ns, cloud.stamp_ns))
             candidates = [i for i in (position - 1, position)

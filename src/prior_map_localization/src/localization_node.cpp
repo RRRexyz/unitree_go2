@@ -312,6 +312,12 @@ void LocalizationNode::publish_localization() {
     if (!latest_odometry_) {
         return;
     }
+    const auto& odometry = *latest_odometry_->message;
+    // 同一里程计时标重复发送同一个位姿。异步地图纠正随下一条新里程计生效。
+    if (last_localization_ && last_localization_->header.stamp == odometry.header.stamp) {
+        localization_pub_->publish(*last_localization_);
+        return;
+    }
     std::optional<Eigen::Isometry3d> T_map_odom;
     {
         const std::lock_guard lock(localization_mutex_);
@@ -321,7 +327,6 @@ void LocalizationNode::publish_localization() {
         return;
     }
 
-    const auto&             odometry   = *latest_odometry_->message;
     const Eigen::Isometry3d T_map_body = *T_map_odom * latest_odometry_->T_odom_body;
     OdomType                localization;
     localization.header.stamp    = odometry.header.stamp;
@@ -334,11 +339,9 @@ void LocalizationNode::publish_localization() {
     auto map_odom_tf           = tf2::eigenToTransform(*T_map_odom);
     map_odom_tf.header         = localization.header;
     map_odom_tf.child_frame_id = odom_frame_;
-    if (last_map_odom_tf_ != map_odom_tf) {
-        map_odom_broadcaster_->sendTransform(map_odom_tf);
-        last_map_odom_tf_ = std::move(map_odom_tf);
-    }
+    map_odom_broadcaster_->sendTransform(map_odom_tf);
     localization_pub_->publish(localization);
+    last_localization_ = std::move(localization);
 }
 
 void LocalizationNode::cache_initial_pose(const PoseType& msg) {

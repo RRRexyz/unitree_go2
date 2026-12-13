@@ -2,6 +2,11 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
+#include <numeric>
+#include <stdexcept>
+
+#include <pcl/common/point_tests.h>
 
 #include <ceres/version.h>
 #include <rclcpp/rclcpp.hpp>
@@ -20,13 +25,83 @@ rclcpp::Logger &btc_logger() {
     static rclcpp::Logger logger = rclcpp::get_logger("btc_desc");
     return logger;
 }
+void validate_config(const cv::FileStorage &settings) {
+    const auto number = [&settings](const char *name, bool integer = false) {
+        const auto   node  = settings[name];
+        const double value = node.real();
+        if ((integer ? !node.isInt() : !(node.isInt() || node.isReal())) || !std::isfinite(value) ||
+            std::abs(value) > std::numeric_limits<float>::max()) {
+            throw std::invalid_argument(std::string("无效的 BTC 参数 ") + name);
+        }
+        return value;
+    };
+    for (const auto *name : {"useful_corner_num", "voxel_init_num", "proj_plane_num", "candidate_num"}) {
+        if (number(name, true) < 1) {
+            throw std::invalid_argument(std::string("BTC 参数必须为正 ") + name);
+        }
+    }
+    for (const auto *name : {"plane_detection_thre",
+                             "plane_merge_normal_thre",
+                             "plane_merge_dis_thre",
+                             "voxel_size",
+                             "proj_image_resolution",
+                             "proj_image_high_inc",
+                             "descriptor_min_len",
+                             "descriptor_max_len",
+                             "max_constrait_dis",
+                             "triangle_resolution",
+                             "dis_threshold",
+                             "normal_threshold",
+                             "rough_dis_threshold"}) {
+        if (static_cast<float>(number(name)) <= 0) {
+            throw std::invalid_argument(std::string("BTC 参数必须为正 ") + name);
+        }
+    }
+    for (const auto *name : {"icp_threshold", "similarity_threshold"}) {
+        const double value = number(name);
+        if (value < 0 || value > 1) {
+            throw std::invalid_argument(std::string("BTC 参数超出 [0,1] ") + name);
+        }
+    }
+    const double neighbors = number("descriptor_near_num", true);
+    const double filter    = number("line_filter_enable", true);
+    const double bins      = (static_cast<float>(number("proj_dis_max")) - static_cast<float>(number("proj_dis_min"))) /
+                        static_cast<float>(number("proj_image_high_inc"));
+    const double summary = number("summary_min_thre");
+    if (number("skip_near_num", true) < 0 || neighbors < 3 || neighbors >= std::numeric_limits<int>::max() ||
+        filter < 0 || filter > 1 || bins < 1 || bins >= 256 || summary < 1 || summary >= 256 ||
+        number("descriptor_min_len") >= number("descriptor_max_len") ||
+        number("descriptor_max_len") / number("triangle_resolution") >= std::numeric_limits<int>::max() - 2.0 ||
+        number("descriptor_max_len") >= 1e6) {
+        throw std::invalid_argument("BTC 邻居、投影或三角形参数超出有效范围");
+    }
+}
+
+bool valid_query_point(const pcl::PointXYZI &point) {
+    return pcl::isFinite(point) && (point.x != 0 || point.y != 0 || point.z != 0);
+}
 }  // namespace
 
-void load_config_setting(std::string &config_file, ConfigSetting &config_setting) {
+bool is_rigid_transform(const Eigen::Matrix4d &transform) {
+    constexpr double tolerance = 1e-5;
+    const auto       rotation  = transform.topLeftCorner<3, 3>();
+    return transform.allFinite() && transform.row(3).isApprox(Eigen::RowVector4d(0, 0, 0, 1), tolerance) &&
+           (rotation.transpose() * rotation).isApprox(Eigen::Matrix3d::Identity(), tolerance) &&
+           std::abs(rotation.determinant() - 1.0) <= tolerance;
+}
+
+void load_config_setting(const std::string &config_file, ConfigSetting &config_setting, bool validate) {
     cv::FileStorage fSettings(config_file, cv::FileStorage::READ);
     if (!fSettings.isOpened()) {
+        if (validate) {
+            throw std::invalid_argument("无法打开 BTC 配置 " + config_file);
+        }
         std::cerr << "Failed to open settings file at: " << config_file << std::endl;
         exit(-1);
+    }
+
+    if (validate) {
+        validate_config(fSettings);
     }
 
     // for binary descriptor
@@ -113,6 +188,10 @@ void down_sampling_voxel(pcl::PointCloud<pcl::PointXYZI> &pl_feat, double voxel_
     }
 }
 double binary_similarity(const BinaryDescriptor &b1, const BinaryDescriptor &b2) {
+    const int summary = b1.summary_ + b2.summary_;
+    if (summary == 0 || b1.occupy_array_.size() != b2.occupy_array_.size()) {
+        return 0;
+    }
     double dis = 0;
     for (size_t i = 0; i < b1.occupy_array_.size(); i++) {
         // to be debug hanming distance
@@ -120,7 +199,7 @@ double binary_similarity(const BinaryDescriptor &b1, const BinaryDescriptor &b2)
             dis += 1;
         }
     }
-    return 2 * dis / (b1.summary_ + b2.summary_);
+    return 2 * dis / summary;
 }
 
 bool binary_greater_sort(BinaryDescriptor a, BinaryDescriptor b) {
@@ -208,113 +287,136 @@ double calc_binary_similaity(const std::vector<std::pair<BTC, BTC>> &match_std_l
     return mean_binary_similarity;
 }
 
-void BtcDescManager::GenerateBtcDescs(const pcl::PointCloud<pcl::PointXYZI>::Ptr &input_cloud,
-                                      const int                                   frame_id,
-                                      std::vector<BTC> &btcs_vec) {  // step1, voxelization and plane dection
-    std::unordered_map<VOXEL_LOC, OctoTree *> voxel_map;
+BtcDescManager::FrameFeatures BtcDescManager::extract_frame(const Cloud::ConstPtr &input_cloud,
+                                                            int                    frame_id,
+                                                            bool                   online) const {
+    FrameFeatures features;
+    if (!input_cloud || input_cloud->empty()) {
+        return features;
+    }
+
+    VoxelMap voxel_map;
     init_voxel_map(input_cloud, voxel_map);
-    pcl::PointCloud<pcl::PointXYZINormal>::Ptr plane_cloud(new pcl::PointCloud<pcl::PointXYZINormal>);
-    get_plane(voxel_map, plane_cloud);
+    get_plane(voxel_map, features.planes);
+    if (online && features.planes->empty()) {
+        return features;
+    }
     if (print_debug_info_) {
-        std::cout << "[Description] planes size:" << plane_cloud->size() << std::endl;
+        std::cout << "[Description] planes size:" << features.planes->size() << std::endl;
     }
 
-    plane_cloud_vec_.push_back(plane_cloud);
-
-    // step3, extraction binary descriptors
-    std::vector<std::shared_ptr<Plane>> proj_plane_list;
-    std::vector<std::shared_ptr<Plane>> merge_plane_list;
-    get_project_plane(voxel_map, proj_plane_list);
-    if (proj_plane_list.size() == 0) {
-        std::shared_ptr<Plane> single_plane(new Plane);
-        single_plane->normal_ << 0, 0, 1;
-        single_plane->center_ << input_cloud->points[0].x, input_cloud->points[0].y, input_cloud->points[0].z;
-        merge_plane_list.push_back(single_plane);
+    std::vector<std::shared_ptr<Plane>> project_planes;
+    std::vector<std::shared_ptr<Plane>> merged_planes;
+    get_project_plane(voxel_map, project_planes);
+    if (project_planes.empty()) {
+        auto plane     = std::make_shared<Plane>();
+        plane->normal_ = Eigen::Vector3d::UnitZ();
+        plane->center_ = input_cloud->front().getVector3fMap().cast<double>();
+        merged_planes.push_back(std::move(plane));
     } else {
-        sort(proj_plane_list.begin(), proj_plane_list.end(), plane_greater_sort);
-        merge_plane(proj_plane_list, merge_plane_list);
-        sort(merge_plane_list.begin(), merge_plane_list.end(), plane_greater_sort);
-    }
-    std::vector<BinaryDescriptor> binary_list;
-    binary_extractor(merge_plane_list, input_cloud, binary_list);
-    history_binary_list_.push_back(binary_list);
-    // corner_cloud_vec_.push_back(corner_points);
-    if (print_debug_info_) {
-        std::cout << "[Description] binary size:" << binary_list.size() << std::endl;
+        std::sort(project_planes.begin(), project_planes.end(), plane_greater_sort);
+        merge_plane(project_planes, merged_planes);
+        std::sort(merged_planes.begin(), merged_planes.end(), plane_greater_sort);
     }
 
-    // step4, generate stable triangle descriptors
-    btcs_vec.clear();
-    generate_btc(binary_list, frame_id, btcs_vec);
+    binary_extractor(merged_planes, input_cloud, features.binary, online);
+    generate_btc(features.binary, frame_id, features.btcs);
     if (print_debug_info_) {
-        std::cout << "[Description] btcs size:" << btcs_vec.size() << std::endl;
+        std::cout << "[Description] binary size:" << features.binary.size() << std::endl;
+        std::cout << "[Description] btcs size:" << features.btcs.size() << std::endl;
     }
-    // step5, clear memory
-    for (auto iter = voxel_map.begin(); iter != voxel_map.end(); iter++) {
-        delete (iter->second);
-    }
-    return;
+    return features;
 }
 
-void BtcDescManager::SearchLoop(const std::vector<BTC> &                     btcs_vec,
-                                std::pair<int, double> &                     loop_result,
-                                std::pair<Eigen::Vector3d, Eigen::Matrix3d> &loop_transform,
-                                std::vector<std::pair<BTC, BTC>> &           loop_std_pair) {
-    if (btcs_vec.size() == 0) {
+void BtcDescManager::GenerateBtcDescs(const Cloud::Ptr &input_cloud, const int frame_id, std::vector<BTC> &btcs_vec) {
+    auto features = extract_frame(input_cloud, frame_id, false);
+    plane_cloud_vec_.push_back(std::move(features.planes));
+    history_binary_list_.push_back(std::move(features.binary));
+    btcs_vec = std::move(features.btcs);
+}
+
+void BtcDescManager::SearchLoop(const std::vector<BTC> &btcs,
+                                std::pair<int, double> &result,
+                                LoopTransform          &transform,
+                                MatchPairs             &pairs) {
+    if (btcs.empty()) {
         RCLCPP_ERROR_STREAM(btc_logger(), "No STDescs!");
-        loop_result = std::pair<int, double>(-1, 0);
+    }
+    search(btcs,
+           plane_cloud_vec_.empty() ? PlaneCloud::ConstPtr{} : plane_cloud_vec_.back(),
+           config_setting_.skip_near_num_,
+           result,
+           transform,
+           pairs);
+}
+
+std::optional<BtcQueryMatch> BtcDescManager::QueryOne(const Cloud::ConstPtr &input_cloud) const {
+    const auto frame_count = plane_cloud_vec_.size();
+    if (!input_cloud || input_cloud->empty() || data_base_.empty() || frame_count == 0 ||
+        frame_count > kMaxBtcDatabaseFrames) {
+        return std::nullopt;
+    }
+    Cloud::ConstPtr cloud = input_cloud;
+    if (!std::all_of(cloud->begin(), cloud->end(), valid_query_point)) {
+        Cloud::Ptr filtered(new Cloud);
+        filtered->reserve(cloud->size());
+        std::copy_if(cloud->begin(), cloud->end(), std::back_inserter(filtered->points), valid_query_point);
+        filtered->width  = filtered->size();
+        filtered->height = 1;
+        cloud            = std::move(filtered);
+    }
+
+    const auto             features = extract_frame(cloud, static_cast<int>(frame_count), true);
+    std::pair<int, double> result;
+    LoopTransform          transform;
+    MatchPairs             pairs;
+    search(features.btcs, features.planes, 0, result, transform, pairs);
+    if (result.first < 0 || !std::isfinite(result.second)) {
+        return std::nullopt;
+    }
+    BtcQueryMatch match{result.first, result.second, Eigen::Isometry3d::Identity()};
+    match.T_map_query.linear()      = transform.second;
+    match.T_map_query.translation() = transform.first;
+    if (!is_rigid_transform(match.T_map_query.matrix())) {
+        return std::nullopt;
+    }
+    return match;
+}
+
+void BtcDescManager::search(const std::vector<BTC>     &btcs,
+                            const PlaneCloud::ConstPtr &query_planes,
+                            int                         skip_near,
+                            std::pair<int, double>     &result,
+                            LoopTransform              &transform,
+                            MatchPairs                 &pairs) const {
+    result = {-1, 0};
+    if (btcs.empty() || !query_planes || query_planes->empty()) {
         return;
     }
-    // step1, select candidates, default number 50
-    auto                      t1 = std::chrono::high_resolution_clock::now();
-    std::vector<BTCMatchList> candidate_matcher_vec;
-    candidate_selector(btcs_vec, candidate_matcher_vec);
 
-    auto t2 = std::chrono::high_resolution_clock::now();
-    // step2, select best candidates from rough candidates
-    double                                      best_score        = 0;
-    int                                         best_candidate_id = -1;
-    int                                         triggle_candidate = -1;
-    std::pair<Eigen::Vector3d, Eigen::Matrix3d> best_transform;
-    std::vector<std::pair<BTC, BTC>>            best_sucess_match_vec;
-    for (size_t i = 0; i < candidate_matcher_vec.size(); i++) {
-        double                                      verify_score = -1;
-        std::pair<Eigen::Vector3d, Eigen::Matrix3d> relative_pose;
-        std::vector<std::pair<BTC, BTC>>            sucess_match_vec;
-        candidate_verify(candidate_matcher_vec[i], verify_score, relative_pose, sucess_match_vec);
+    std::vector<BTCMatchList> candidates;
+    candidate_selector(btcs, skip_near, candidates);
+    double best_score = 0;
+    for (const auto &candidate : candidates) {
+        double        score = -1;
+        LoopTransform pose;
+        MatchPairs    verified;
+        candidate_verify(candidate, query_planes, score, pose, verified);
         if (print_debug_info_) {
-            std::cout << "[Retreival] try frame:" << candidate_matcher_vec[i].match_id_.second
-                      << ", rough size:" << candidate_matcher_vec[i].match_list_.size() << ", score:" << verify_score
-                      << std::endl;
+            std::cout << "[Retreival] try frame:" << candidate.match_id_.second
+                      << ", rough size:" << candidate.match_list_.size() << ", score:" << score << std::endl;
         }
-
-        if (verify_score > best_score) {
-            best_score            = verify_score;
-            best_candidate_id     = candidate_matcher_vec[i].match_id_.second;
-            best_transform        = relative_pose;
-            best_sucess_match_vec = sucess_match_vec;
-            triggle_candidate     = i;
-            // std::cout << "[Retreival] best candidate:" << best_candidate_id
-            //           << ", score:" << best_score << std::endl;
+        if (score > best_score) {
+            best_score = score;
+            if (score > config_setting_.icp_threshold_) {
+                result    = {candidate.match_id_.second, score};
+                transform = pose;
+                pairs     = std::move(verified);
+            }
         }
     }
-    auto t3 = std::chrono::high_resolution_clock::now();
-
-    // std::cout << "[Time] candidate selector: " << time_inc(t2, t1)
-    //           << " ms, candidate verify: " << time_inc(t3, t2) << "ms"
-    //           << std::endl;
     if (print_debug_info_) {
-        std::cout << "[Retreival] best candidate:" << best_candidate_id << ", score:" << best_score << std::endl;
-    }
-
-    if (best_score > config_setting_.icp_threshold_) {
-        loop_result    = std::pair<int, double>(best_candidate_id, best_score);
-        loop_transform = best_transform;
-        loop_std_pair  = best_sucess_match_vec;
-        return;
-    } else {
-        loop_result = std::pair<int, double>(-1, 0);
-        return;
+        std::cout << "[Retreival] best candidate:" << result.first << ", score:" << best_score << std::endl;
     }
 }
 
@@ -372,7 +474,7 @@ bool load_binary_descriptor(std::ifstream &in, BinaryDescriptor &binary) {
     in.read(reinterpret_cast<char *>(binary.location_.data()), 3 * sizeof(double));
     unsigned int occupy_num = 0;
     in.read(reinterpret_cast<char *>(&occupy_num), sizeof(occupy_num));
-    if (!in || occupy_num > kMaxOccupyNum) {
+    if (!in || occupy_num > kMaxOccupyNum || !binary.location_.allFinite()) {
         return false;
     }
     std::vector<unsigned char> occupy_bits((occupy_num + 7) / 8, 0);
@@ -399,13 +501,15 @@ void save_btc(std::ofstream &out, const BTC &single_std) {
 bool load_btc(std::ifstream &in, unsigned short frame_id, BTC &single_std) {
     in.read(reinterpret_cast<char *>(single_std.triangle_.data()), 3 * sizeof(double));
     in.read(reinterpret_cast<char *>(single_std.center_.data()), 3 * sizeof(double));
-    if (!in || !load_binary_descriptor(in, single_std.binary_A_) || !load_binary_descriptor(in, single_std.binary_B_) ||
+    if (!in || !single_std.triangle_.allFinite() || !single_std.center_.allFinite() ||
+        (single_std.triangle_.array() < 0).any() ||
+        (single_std.triangle_.array() >= std::numeric_limits<int>::max() - 2.0).any() ||
+        !load_binary_descriptor(in, single_std.binary_A_) || !load_binary_descriptor(in, single_std.binary_B_) ||
         !load_binary_descriptor(in, single_std.binary_C_)) {
         return false;
     }
     single_std.frame_number_ = frame_id;
-    // angle_ is computed from uninitialized normals in generate_btc and is never
-    // read anywhere, so it is not stored and restored as zero
+    // angle_ is unused and does not appear in the DB format.
     single_std.angle_.setZero();
     return true;
 }
@@ -436,7 +540,8 @@ bool load_plane_cloud(std::ifstream &in, pcl::PointCloud<pcl::PointXYZINormal> &
     for (unsigned int i = 0; i < plane_num; ++i) {
         float values[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         in.read(reinterpret_cast<char *>(values), sizeof(values));
-        if (!in) {
+        if (!in ||
+            !std::all_of(std::begin(values), std::end(values), [](float value) { return std::isfinite(value); })) {
             return false;
         }
         pcl::PointXYZINormal plane_point;
@@ -523,7 +628,7 @@ bool BtcDescManager::SaveBtcDatabase(const std::string &file) {
     return true;
 }
 
-bool BtcDescManager::LoadBtcDatabase(const std::string &file) {
+bool BtcDescManager::LoadBtcDatabase(const std::string &file, bool require_queryable) {
     std::ifstream in(file, std::ios::binary);
     if (!in.is_open()) {
         RCLCPP_ERROR_STREAM(btc_logger(), "Can not open descriptor database:" << file);
@@ -543,6 +648,13 @@ bool BtcDescManager::LoadBtcDatabase(const std::string &file) {
         return false;
     }
 
+    if (require_queryable && (!with_plane || frame_num == 0 || frame_num > kMaxBtcDatabaseFrames)) {
+        RCLCPP_ERROR_STREAM(btc_logger(),
+                            "Online queries require a V2 database with 1–"
+                                << kMaxBtcDatabaseFrames << " frames: " << file << " (frames: " << frame_num << ")");
+        return false;
+    }
+
     data_base_.clear();
     plane_cloud_vec_.clear();
     for (unsigned int i = 0; i < frame_num; ++i) {
@@ -556,7 +668,8 @@ bool BtcDescManager::LoadBtcDatabase(const std::string &file) {
         if (with_plane) {
             // the frame id doubles as the index into plane_cloud_vec_
             if (frame_id != i) {
-                RCLCPP_ERROR_STREAM(btc_logger(), "Frame id " << frame_id << " does not match its order " << i << ":" << file);
+                RCLCPP_ERROR_STREAM(btc_logger(),
+                                    "Frame id " << frame_id << " does not match its order " << i << ":" << file);
                 return false;
             }
             pcl::PointCloud<pcl::PointXYZINormal>::Ptr plane_cloud(new pcl::PointCloud<pcl::PointXYZINormal>);
@@ -578,19 +691,32 @@ bool BtcDescManager::LoadBtcDatabase(const std::string &file) {
         std::vector<BTC> btcs_vec(btc_num);
         for (unsigned int j = 0; j < btc_num; ++j) {
             if (!load_btc(in, frame_id, btcs_vec[j])) {
-                RCLCPP_ERROR_STREAM(btc_logger(), "Failed to load descriptor " << j << " of frame " << frame_id << ":" << file);
+                RCLCPP_ERROR_STREAM(btc_logger(),
+                                    "Failed to load descriptor " << j << " of frame " << frame_id << ":" << file);
                 return false;
             }
         }
         // reuse the insertion of the online stage to keep the hash layout identical
         AddBtcDescs(btcs_vec);
     }
+    if (require_queryable) {
+        const bool usable = std::any_of(data_base_.begin(), data_base_.end(), [&](const auto &bucket) {
+            return std::any_of(bucket.second.begin(), bucket.second.end(), [&](const auto &descriptor) {
+                return descriptor.frame_number_ < plane_cloud_vec_.size() &&
+                       !plane_cloud_vec_[descriptor.frame_number_]->empty();
+            });
+        });
+        if (!usable || in.peek() != std::char_traits<char>::eof()) {
+            RCLCPP_ERROR_STREAM(btc_logger(), "No queryable frames or unexpected trailing data: " << file);
+            return false;
+        }
+    }
     return true;
 }
 
 void BtcDescManager::PlaneGeomrtricIcp(const pcl::PointCloud<pcl::PointXYZINormal>::Ptr &source_cloud,
                                        const pcl::PointCloud<pcl::PointXYZINormal>::Ptr &target_cloud,
-                                       std::pair<Eigen::Vector3d, Eigen::Matrix3d> &     transform) {
+                                       std::pair<Eigen::Vector3d, Eigen::Matrix3d>      &transform) {
     pcl::KdTreeFLANN<pcl::PointXYZ>::Ptr kd_tree(new pcl::KdTreeFLANN<pcl::PointXYZ>);
     pcl::PointCloud<pcl::PointXYZ>::Ptr  input_cloud(new pcl::PointCloud<pcl::PointXYZ>);
     for (size_t i = 0; i < target_cloud->size(); i++) {
@@ -667,44 +793,35 @@ void BtcDescManager::PlaneGeomrtricIcp(const pcl::PointCloud<pcl::PointXYZINorma
     transform.second = rot;
 }
 
-void BtcDescManager::init_voxel_map(const pcl::PointCloud<pcl::PointXYZI>::Ptr &input_cloud,
-                                    std::unordered_map<VOXEL_LOC, OctoTree *> & voxel_map) {
-    uint plsize = input_cloud->size();
-    for (uint i = 0; i < plsize; i++) {
-        Eigen::Vector3d p_c(input_cloud->points[i].x, input_cloud->points[i].y, input_cloud->points[i].z);
-        double          loc_xyz[3];
-        for (int j = 0; j < 3; j++) {
-            loc_xyz[j] = p_c[j] / config_setting_.voxel_size_;
-            if (loc_xyz[j] < 0) {
-                loc_xyz[j] -= 1.0;
+void BtcDescManager::init_voxel_map(const Cloud::ConstPtr &input_cloud, VoxelMap &voxel_map) const {
+    for (const auto &point : *input_cloud) {
+        const Eigen::Vector3d position = point.getVector3fMap().cast<double>();
+        Eigen::Vector3d       voxel    = position / config_setting_.voxel_size_;
+        if (!voxel.allFinite() || voxel.cwiseAbs().maxCoeff() > 1e12) {
+            continue;  // Leave headroom for BTC's integer voxel hash.
+        }
+        for (Eigen::Index j = 0; j < voxel.size(); ++j) {
+            if (voxel[j] < 0) {
+                voxel[j] -= 1.0;
             }
         }
-        VOXEL_LOC position((int64_t)loc_xyz[0], (int64_t)loc_xyz[1], (int64_t)loc_xyz[2]);
-        auto      iter = voxel_map.find(position);
-        if (iter != voxel_map.end()) {
-            voxel_map[position]->voxel_points_.push_back(p_c);
-        } else {
-            OctoTree *octo_tree = new OctoTree(config_setting_);
-            voxel_map[position] = octo_tree;
-            voxel_map[position]->voxel_points_.push_back(p_c);
+        const VOXEL_LOC location(
+            static_cast<int64_t>(voxel[0]), static_cast<int64_t>(voxel[1]), static_cast<int64_t>(voxel[2]));
+        auto &cell = voxel_map[location];
+        if (!cell) {
+            cell = std::make_unique<OctoTree>(config_setting_);
         }
+        cell->voxel_points_.push_back(position);
     }
-    std::vector<std::unordered_map<VOXEL_LOC, OctoTree *>::iterator> iter_list;
-    std::vector<size_t>                                              index;
-    size_t                                                           i = 0;
-    for (auto iter = voxel_map.begin(); iter != voxel_map.end(); ++iter) {
-        index.push_back(i);
-        i++;
-        iter_list.push_back(iter);
-        // iter->second->init_octo_tree();
+    std::vector<OctoTree *> cells;
+    cells.reserve(voxel_map.size());
+    for (const auto &entry : voxel_map) {
+        cells.push_back(entry.second.get());
     }
-    std::for_each(std::execution::par_unseq, index.begin(), index.end(), [&](const size_t &i) {
-        iter_list[i]->second->init_octo_tree();
-    });
+    std::for_each(std::execution::par, cells.begin(), cells.end(), [](auto *cell) { cell->init_octo_tree(); });
 }
 
-void BtcDescManager::get_plane(const std::unordered_map<VOXEL_LOC, OctoTree *> &voxel_map,
-                               pcl::PointCloud<pcl::PointXYZINormal>::Ptr &     plane_cloud) {
+void BtcDescManager::get_plane(const VoxelMap &voxel_map, PlaneCloud::Ptr &plane_cloud) const {
     for (auto iter = voxel_map.begin(); iter != voxel_map.end(); iter++) {
         if (iter->second->plane_ptr_->is_plane_) {
             pcl::PointXYZINormal pi;
@@ -719,13 +836,16 @@ void BtcDescManager::get_plane(const std::unordered_map<VOXEL_LOC, OctoTree *> &
     }
 }
 
-void BtcDescManager::get_project_plane(std::unordered_map<VOXEL_LOC, OctoTree *> &voxel_map,
-                                       std::vector<std::shared_ptr<Plane>> &      project_plane_list) {
+void BtcDescManager::get_project_plane(const VoxelMap                      &voxel_map,
+                                       std::vector<std::shared_ptr<Plane>> &project_plane_list) const {
     std::vector<std::shared_ptr<Plane>> origin_list;
     for (auto iter = voxel_map.begin(); iter != voxel_map.end(); iter++) {
         if (iter->second->plane_ptr_->is_plane_) {
             origin_list.push_back(iter->second->plane_ptr_);
         }
+    }
+    if (origin_list.size() < 2) {
+        return;
     }
     for (size_t i = 0; i < origin_list.size(); i++)
         origin_list[i]->id_ = 0;
@@ -820,7 +940,7 @@ void BtcDescManager::get_project_plane(std::unordered_map<VOXEL_LOC, OctoTree *>
 }
 
 void BtcDescManager::merge_plane(std::vector<std::shared_ptr<Plane>> &origin_list,
-                                 std::vector<std::shared_ptr<Plane>> &merge_plane_list) {
+                                 std::vector<std::shared_ptr<Plane>> &merge_plane_list) const {
     if (origin_list.size() == 1) {
         merge_plane_list = origin_list;
         return;
@@ -916,9 +1036,10 @@ void BtcDescManager::merge_plane(std::vector<std::shared_ptr<Plane>> &origin_lis
     }
 }
 
-void BtcDescManager::binary_extractor(const std::vector<std::shared_ptr<Plane>>   proj_plane_list,
-                                      const pcl::PointCloud<pcl::PointXYZI>::Ptr &input_cloud,
-                                      std::vector<BinaryDescriptor> &             binary_descriptor_list) {
+void BtcDescManager::binary_extractor(const std::vector<std::shared_ptr<Plane>> &proj_plane_list,
+                                      const Cloud::ConstPtr                     &input_cloud,
+                                      std::vector<BinaryDescriptor>             &binary_descriptor_list,
+                                      bool                                       online) const {
     binary_descriptor_list.clear();
     std::vector<BinaryDescriptor> temp_binary_list;
     Eigen::Vector3d               last_normal(0, 0, 0);
@@ -934,8 +1055,10 @@ void BtcDescManager::binary_extractor(const std::vector<std::shared_ptr<Plane>> 
         // (proj_normal - last_normal).norm() > 0.3，如果系统效果一般可以试试改这里
         if ((proj_normal - last_normal).norm() < 0.3 || (proj_normal + last_normal).norm() > 0.3) {
             last_normal = proj_normal;
-            std::cout << "[Description] reference plane normal:" << proj_normal.transpose()
-                      << ", center:" << proj_center.transpose() << std::endl;
+            if (!online || print_debug_info_) {
+                std::cout << "[Description] reference plane normal:" << proj_normal.transpose()
+                          << ", center:" << proj_center.transpose() << std::endl;
+            }
             useful_proj_num++;
             extract_binary(proj_center, proj_normal, input_cloud, prepare_binary_list);
             for (auto bi : prepare_binary_list) {
@@ -958,10 +1081,10 @@ void BtcDescManager::binary_extractor(const std::vector<std::shared_ptr<Plane>> 
     return;
 }
 
-void BtcDescManager::extract_binary(const Eigen::Vector3d &                     project_center,
-                                    const Eigen::Vector3d &                     project_normal,
-                                    const pcl::PointCloud<pcl::PointXYZI>::Ptr &input_cloud,
-                                    std::vector<BinaryDescriptor> &             binary_list) {
+void BtcDescManager::extract_binary(const Eigen::Vector3d         &project_center,
+                                    const Eigen::Vector3d         &project_normal,
+                                    const Cloud::ConstPtr         &input_cloud,
+                                    std::vector<BinaryDescriptor> &binary_list) const {
     binary_list.clear();
     double                       binary_min_dis     = config_setting_.summary_min_thre_;
     double                       resolution         = config_setting_.proj_image_resolution_;
@@ -1019,13 +1142,15 @@ void BtcDescManager::extract_binary(const Eigen::Vector3d &                     
         cur_project[1] = (-B * (A * x + C * z + D) + y * (A * A + C * C)) / (A * A + B * B + C * C);
         cur_project[2] = (-C * (A * x + B * y + D) + z * (A * A + B * B)) / (A * A + B * B + C * C);
         pcl::PointXYZ p;
-        p.x                       = cur_project[0];
-        p.y                       = cur_project[1];
-        p.z                       = cur_project[2];
-        double          project_x = cur_project[0] * ay + cur_project[1] * by + cur_project[2] * cy + dy;
-        double          project_y = cur_project[0] * ax + cur_project[1] * bx + cur_project[2] * cx + dx;
-        Eigen::Vector2d p_2d(project_x, project_y);
-        point_list_2d.push_back(p_2d);
+        p.x              = cur_project[0];
+        p.y              = cur_project[1];
+        p.z              = cur_project[2];
+        double project_x = cur_project[0] * ay + cur_project[1] * by + cur_project[2] * cy + dy;
+        double project_y = cur_project[0] * ax + cur_project[1] * bx + cur_project[2] * cx + dx;
+        if (!std::isfinite(project_x) || !std::isfinite(project_y) || !std::isfinite(dis)) {
+            continue;
+        }
+        point_list_2d.emplace_back(project_x, project_y);
         dis_list_2d.push_back(dis);
         point_list_3d.points.push_back(pi);
     }
@@ -1051,15 +1176,24 @@ void BtcDescManager::extract_binary(const Eigen::Vector3d &                     
         }
     }
     // segment project cloud
-    int    segmen_base_num = 5;
-    double segmen_len      = segmen_base_num * resolution;
-    int    x_segment_num   = (max_x - min_x) / segmen_len + 1;
-    int    y_segment_num   = (max_y - min_y) / segmen_len + 1;
-    int    x_axis_len      = (int)((max_x - min_x) / resolution + segmen_base_num);
-    int    y_axis_len      = (int)((max_y - min_y) / resolution + segmen_base_num);
+    int              segmen_base_num      = 5;
+    double           segmen_len           = segmen_base_num * resolution;
+    const double     cols                 = (max_x - min_x) / resolution + segmen_base_num;
+    const double     rows                 = (max_y - min_y) / resolution + segmen_base_num;
+    constexpr double max_projection_cells = 2000000;
+    const double     bin_count            = (dis_threshold_max - dis_threshold_min) / high_inc;
+    if (!std::isfinite(cols) || !std::isfinite(rows) || cols * rows > max_projection_cells || cols < segmen_base_num ||
+        rows < segmen_base_num || bin_count < 1 || bin_count >= 256) {
+        return;
+    }
+    const int cut_num       = static_cast<int>(bin_count);
+    int       x_segment_num = (max_x - min_x) / segmen_len + 1;
+    int       y_segment_num = (max_y - min_y) / segmen_len + 1;
+    const int x_axis_len    = static_cast<int>(cols);
+    const int y_axis_len    = static_cast<int>(rows);
 
     std::vector<double> **dis_container    = new std::vector<double> *[x_axis_len];
-    BinaryDescriptor **   binary_container = new BinaryDescriptor *[x_axis_len];
+    BinaryDescriptor    **binary_container = new BinaryDescriptor *[x_axis_len];
     for (int i = 0; i < x_axis_len; i++) {
         dis_container[i]    = new std::vector<double>[y_axis_len];
         binary_container[i] = new BinaryDescriptor[y_axis_len];
@@ -1104,7 +1238,6 @@ void BtcDescManager::extract_binary(const Eigen::Vector3d &                     
         for (int y = 0; y < y_axis_len; y++) {
             // calc segment dis array
             if (img_count[x][y] > 0) {
-                int                 cut_num = (dis_threshold_max - dis_threshold_min) / high_inc;
                 std::vector<bool>   occup_list;
                 std::vector<double> cnt_list;
                 BinaryDescriptor    single_binary;
@@ -1114,7 +1247,9 @@ void BtcDescManager::extract_binary(const Eigen::Vector3d &                     
                 }
                 for (size_t j = 0; j < dis_container[x][y].size(); j++) {
                     int cnt_index = (dis_container[x][y][j] - dis_threshold_min) / high_inc;
-                    cnt_list[cnt_index]++;
+                    if (cnt_index >= 0 && cnt_index < cut_num) {
+                        cnt_list[cnt_index]++;
+                    }
                 }
                 double segmnt_dis = 0;
                 for (size_t i = 0; i < cut_num; i++) {
@@ -1238,7 +1373,10 @@ void BtcDescManager::extract_binary(const Eigen::Vector3d &                     
     delete[] mean_y_list;
 }
 
-void BtcDescManager::non_maxi_suppression(std::vector<BinaryDescriptor> &binary_list) {
+void BtcDescManager::non_maxi_suppression(std::vector<BinaryDescriptor> &binary_list) const {
+    if (binary_list.empty()) {
+        return;
+    }
     pcl::PointCloud<pcl::PointXYZ>::Ptr prepare_key_cloud(new pcl::PointCloud<pcl::PointXYZ>);
     pcl::KdTreeFLANN<pcl::PointXYZ>     kd_tree;
     std::vector<int>                    pre_count_list;
@@ -1287,8 +1425,11 @@ void BtcDescManager::non_maxi_suppression(std::vector<BinaryDescriptor> &binary_
 }
 
 void BtcDescManager::generate_btc(const std::vector<BinaryDescriptor> &binary_list,
-                                  const int &                          frame_id,
-                                  std::vector<BTC> &                   btc_list) {
+                                  const int                           &frame_id,
+                                  std::vector<BTC>                    &btc_list) const {
+    if (binary_list.size() < 3) {
+        return;
+    }
     double                              scale = 1.0 / config_setting_.std_side_resolution_;
     std::unordered_map<VOXEL_LOC, bool> feat_map;
     pcl::PointCloud<pcl::PointXYZ>      key_cloud;
@@ -1301,14 +1442,15 @@ void BtcDescManager::generate_btc(const std::vector<BinaryDescriptor> &binary_li
     }
     pcl::KdTreeFLANN<pcl::PointXYZ>::Ptr kd_tree(new pcl::KdTreeFLANN<pcl::PointXYZ>);
     kd_tree->setInputCloud(key_cloud.makeShared());
-    int                K = config_setting_.descriptor_near_num_;
+    const int K = std::min(static_cast<int>(config_setting_.descriptor_near_num_), static_cast<int>(key_cloud.size()));
     std::vector<int>   pointIdxNKNSearch(K);
     std::vector<float> pointNKNSquaredDistance(K);
     for (size_t i = 0; i < key_cloud.size(); i++) {
         pcl::PointXYZ searchPoint = key_cloud.points[i];
-        if (kd_tree->nearestKSearch(searchPoint, K, pointIdxNKNSearch, pointNKNSquaredDistance) > 0) {
-            for (int m = 1; m < K - 1; m++) {
-                for (int n = m + 1; n < K; n++) {
+        const int     found       = kd_tree->nearestKSearch(searchPoint, K, pointIdxNKNSearch, pointNKNSquaredDistance);
+        if (found >= 3) {
+            for (int m = 1; m < found - 1; m++) {
+                for (int n = m + 1; n < found; n++) {
                     pcl::PointXYZ p1 = searchPoint;
                     pcl::PointXYZ p2 = key_cloud.points[pointIdxNKNSearch[m]];
                     pcl::PointXYZ p3 = key_cloud.points[pointIdxNKNSearch[n]];
@@ -1361,7 +1503,6 @@ void BtcDescManager::generate_btc(const std::vector<BinaryDescriptor> &binary_li
                     d_p.z = c * 1000;
                     VOXEL_LOC        position((int64_t)d_p.x, (int64_t)d_p.y, (int64_t)d_p.z);
                     auto             iter = feat_map.find(position);
-                    Eigen::Vector3d  normal_1, normal_2, normal_3;
                     BinaryDescriptor binary_A;
                     BinaryDescriptor binary_B;
                     BinaryDescriptor binary_C;
@@ -1402,19 +1543,9 @@ void BtcDescManager::generate_btc(const std::vector<BinaryDescriptor> &binary_li
                         single_descriptor.binary_C_ = binary_C;
                         single_descriptor.center_   = (A + B + C) / 3;
                         single_descriptor.triangle_ << scale * a, scale * b, scale * c;
-                        single_descriptor.angle_[0] = fabs(5 * normal_1.dot(normal_2));
-                        single_descriptor.angle_[1] = fabs(5 * normal_1.dot(normal_3));
-                        single_descriptor.angle_[2] = fabs(5 * normal_3.dot(normal_2));
-                        // single_descriptor.angle << 0, 0, 0;
+                        single_descriptor.angle_.setZero();
                         single_descriptor.frame_number_ = frame_id;
-                        // single_descriptor.score_frame_.push_back(frame_number);
-                        Eigen::Matrix3d triangle_positon;
-                        triangle_positon.block<3, 1>(0, 0) = A;
-                        triangle_positon.block<3, 1>(0, 1) = B;
-                        triangle_positon.block<3, 1>(0, 2) = C;
-                        // single_descriptor.position_list_.push_back(triangle_positon);
-                        // single_descriptor.triangle_scale_ = scale;
-                        feat_map[position] = true;
+                        feat_map[position]              = true;
                         btc_list.push_back(single_descriptor);
                     }
                 }
@@ -1423,149 +1554,86 @@ void BtcDescManager::generate_btc(const std::vector<BinaryDescriptor> &binary_li
     }
 }
 
-void BtcDescManager::candidate_selector(const std::vector<BTC> &   current_STD_list,
-                                        std::vector<BTCMatchList> &candidate_matcher_vec) {
-    int                              current_frame_id   = current_STD_list[0].frame_number_;
-    int                              outlier            = 0;
-    double                           max_dis            = 50;
-    double                           match_array[20000] = {0};
-    std::vector<std::pair<BTC, BTC>> match_list;
-    std::vector<int>                 match_list_index;
-    std::vector<Eigen::Vector3i>     voxel_round;
-    for (int x = -1; x <= 1; x++) {
-        for (int y = -1; y <= 1; y++) {
-            for (int z = -1; z <= 1; z++) {
-                Eigen::Vector3i voxel_inc(x, y, z);
-                voxel_round.push_back(voxel_inc);
-            }
-        }
-    }
-    std::vector<bool>                 useful_match(current_STD_list.size());
-    std::vector<std::vector<size_t>>  useful_match_index(current_STD_list.size());
-    std::vector<std::vector<BTC_LOC>> useful_match_position(current_STD_list.size());
-    std::vector<size_t>               index(current_STD_list.size());
-    for (size_t i = 0; i < index.size(); ++i) {
-        index[i]        = i;
-        useful_match[i] = false;
-    }
-    std::mutex mylock;
-    auto       t0 = std::chrono::high_resolution_clock::now();
-
-    int query_num = 0;
-    int pass_num  = 0;
-    std::for_each(std::execution::par_unseq, index.begin(), index.end(), [&](const size_t &i) {
-        BTC     descriptor = current_STD_list[i];
-        BTC_LOC position;
-        int     best_index = 0;
-        BTC_LOC best_position;
-        double  dis_threshold = descriptor.triangle_.norm() * config_setting_.rough_dis_threshold_;  // old 0.005
-        for (auto voxel_inc : voxel_round) {
-            position.x = (int)(descriptor.triangle_[0] + voxel_inc[0]);
-            position.y = (int)(descriptor.triangle_[1] + voxel_inc[1]);
-            position.z = (int)(descriptor.triangle_[2] + voxel_inc[2]);
-            Eigen::Vector3d voxel_center((double)position.x + 0.5, (double)position.y + 0.5, (double)position.z + 0.5);
-            if ((descriptor.triangle_ - voxel_center).norm() < 1.5) {
-                auto iter = data_base_.find(position);
-                if (iter != data_base_.end()) {
-                    bool is_push_position = false;
-                    for (size_t j = 0; j < data_base_[position].size(); j++) {
-                        if ((descriptor.frame_number_ - data_base_[position][j].frame_number_) >
-                            config_setting_.skip_near_num_) {
-                            double dis = (descriptor.triangle_ - data_base_[position][j].triangle_).norm();
-                            if (dis < dis_threshold) {
-                                double similarity =
-                                    (binary_similarity(descriptor.binary_A_, data_base_[position][j].binary_A_) +
-                                     binary_similarity(descriptor.binary_B_, data_base_[position][j].binary_B_) +
-                                     binary_similarity(descriptor.binary_C_, data_base_[position][j].binary_C_)) /
-                                    3;
-                                if (similarity > config_setting_.similarity_threshold_) {
-                                    useful_match[i] = true;
-                                    useful_match_position[i].push_back(position);
-                                    useful_match_index[i].push_back(j);
-                                }
-                            }
+void BtcDescManager::candidate_selector(const std::vector<BTC>    &btcs,
+                                        int                        skip_near,
+                                        std::vector<BTCMatchList> &candidates) const {
+    std::vector<std::vector<const BTC *>> matches(btcs.size());
+    std::vector<std::size_t>              indices(btcs.size());
+    std::iota(indices.begin(), indices.end(), 0);
+    std::for_each(std::execution::par, indices.begin(), indices.end(), [&](std::size_t i) {
+        const auto  &descriptor = btcs[i];
+        const double threshold  = descriptor.triangle_.norm() * config_setting_.rough_dis_threshold_;
+        auto        &selected   = matches[i];
+        for (int x = -1; x <= 1; ++x) {
+            for (int y = -1; y <= 1; ++y) {
+                for (int z = -1; z <= 1; ++z) {
+                    const BTC_LOC         position(static_cast<int>(descriptor.triangle_.x() + x),
+                                           static_cast<int>(descriptor.triangle_.y() + y),
+                                           static_cast<int>(descriptor.triangle_.z() + z));
+                    const Eigen::Vector3d center(position.x + 0.5, position.y + 0.5, position.z + 0.5);
+                    if ((descriptor.triangle_ - center).norm() >= 1.5) {
+                        continue;
+                    }
+                    const auto bucket = data_base_.find(position);
+                    if (bucket == data_base_.end()) {
+                        continue;
+                    }
+                    for (const auto &stored : bucket->second) {
+                        const auto id = stored.frame_number_;
+                        if (id >= kMaxBtcDatabaseFrames || id >= plane_cloud_vec_.size() || !plane_cloud_vec_[id] ||
+                            plane_cloud_vec_[id]->empty() || descriptor.frame_number_ - id <= skip_near ||
+                            (descriptor.triangle_ - stored.triangle_).norm() >= threshold) {
+                            continue;
+                        }
+                        const double similarity = (binary_similarity(descriptor.binary_A_, stored.binary_A_) +
+                                                   binary_similarity(descriptor.binary_B_, stored.binary_B_) +
+                                                   binary_similarity(descriptor.binary_C_, stored.binary_C_)) /
+                                                  3;
+                        if (similarity > config_setting_.similarity_threshold_) {
+                            selected.push_back(&stored);
                         }
                     }
                 }
             }
         }
     });
-    std::vector<Eigen::Vector2i, Eigen::aligned_allocator<Eigen::Vector2i>> index_recorder;
-    auto t1 = std::chrono::high_resolution_clock::now();
-    for (size_t i = 0; i < useful_match.size(); i++) {
-        if (useful_match[i]) {
-            for (size_t j = 0; j < useful_match_index[i].size(); j++) {
-                match_array[data_base_[useful_match_position[i][j]][useful_match_index[i][j]].frame_number_] += 1;
-                Eigen::Vector2i match_index(i, j);
-                index_recorder.push_back(match_index);
-                // match_list.push_back(single_match_pair);
-                match_list_index.push_back(
-                    data_base_[useful_match_position[i][j]][useful_match_index[i][j]].frame_number_);
-            }
+
+    using MatchReferences = std::vector<std::pair<const BTC *, const BTC *>>;
+    std::map<int, MatchReferences> by_frame;
+    for (std::size_t i = 0; i < btcs.size(); ++i) {
+        for (const auto *match : matches[i]) {
+            by_frame[match->frame_number_].emplace_back(&btcs[i], match);
         }
     }
-    bool multi_thread_en = false;
-    if (multi_thread_en) {
-        std::for_each(std::execution::par_unseq, index.begin(), index.end(), [&](const size_t &i) {
-            if (useful_match[i]) {
-                std::pair<BTC, BTC> single_match_pair;
-                single_match_pair.first = current_STD_list[i];
-                for (size_t j = 0; j < useful_match_index[i].size(); j++) {
-                    single_match_pair.second = data_base_[useful_match_position[i][j]][useful_match_index[i][j]];
-                    mylock.lock();
-                    match_array[single_match_pair.second.frame_number_] += 1;
-                    match_list.push_back(single_match_pair);
-                    match_list_index.push_back(single_match_pair.second.frame_number_);
-                    mylock.unlock();
-                }
-            }
-        });
+    std::vector<decltype(by_frame)::const_iterator> ranked;
+    for (auto frame = by_frame.cbegin(); frame != by_frame.cend(); ++frame) {
+        if (frame->second.size() >= 5) {
+            ranked.push_back(frame);
+        }
     }
-
-    auto t2 = std::chrono::high_resolution_clock::now();
-    // std::cout << "prepare match list size: " << match_list_index.size()
-    //           << std::endl;
-    // use index recorder
-
-    for (int cnt = 0; cnt < config_setting_.candidate_num_; cnt++) {
-        double max_vote       = 1;
-        int    max_vote_index = -1;
-        for (int i = 0; i < 20000; i++) {
-            if (match_array[i] > max_vote) {
-                max_vote       = match_array[i];
-                max_vote_index = i;
-            }
+    // The former vote scan broke ties by ascending frame ID.
+    std::stable_sort(
+        ranked.begin(), ranked.end(), [](const auto &a, const auto &b) { return a->second.size() > b->second.size(); });
+    for (std::size_t i = 0; i < ranked.size() && static_cast<int>(i) < config_setting_.candidate_num_; ++i) {
+        const auto  &frame = *ranked[i];
+        BTCMatchList candidate{};
+        candidate.match_id_    = {btcs.front().frame_number_, frame.first};
+        candidate.match_frame_ = frame.first;
+        candidate.match_list_.reserve(frame.second.size());
+        for (const auto &pair : frame.second) {
+            candidate.match_list_.emplace_back(*pair.first, *pair.second);
         }
-        BTCMatchList match_triangle_list;
-        if (max_vote_index >= 0 && max_vote >= 5) {
-            match_array[max_vote_index]          = 0;
-            match_triangle_list.match_frame_     = max_vote_index;
-            match_triangle_list.match_id_.first  = current_frame_id;
-            match_triangle_list.match_id_.second = max_vote_index;
-            double mean_dis                      = 0;
-            for (size_t i = 0; i < index_recorder.size(); i++) {
-                if (match_list_index[i] == max_vote_index) {
-                    std::pair<BTC, BTC> single_match_pair;
-                    single_match_pair.first = current_STD_list[index_recorder[i][0]];
-                    single_match_pair.second =
-                        data_base_[useful_match_position[index_recorder[i][0]][index_recorder[i][1]]]
-                                  [useful_match_index[index_recorder[i][0]][index_recorder[i][1]]];
-                    match_triangle_list.match_list_.push_back(single_match_pair);
-                }
-            }
-            candidate_matcher_vec.push_back(match_triangle_list);
-        }
+        candidates.push_back(std::move(candidate));
     }
 }
 
-void BtcDescManager::candidate_verify(const BTCMatchList &                         candidate_matcher,
-                                      double &                                     verify_score,
+void BtcDescManager::candidate_verify(const BTCMatchList                          &candidate_matcher,
+                                      const PlaneCloud::ConstPtr                  &query_planes,
+                                      double                                      &verify_score,
                                       std::pair<Eigen::Vector3d, Eigen::Matrix3d> &relative_pose,
-                                      std::vector<std::pair<BTC, BTC>> &           sucess_match_list) {
+                                      std::vector<std::pair<BTC, BTC>>            &sucess_match_list) const {
     sucess_match_list.clear();
     double              dis_threshold = 3;
-    std::time_t         solve_time    = 0;
-    std::time_t         verify_time   = 0;
     int                 skip_len      = (int)(candidate_matcher.match_list_.size() / 50) + 1;
     int                 use_size      = candidate_matcher.match_list_.size() / skip_len;
     std::vector<size_t> index(use_size);
@@ -1573,16 +1641,14 @@ void BtcDescManager::candidate_verify(const BTCMatchList &                      
     for (size_t i = 0; i < index.size(); i++) {
         index[i] = i;
     }
-    std::mutex mylock;
-    auto       t0 = std::chrono::high_resolution_clock::now();
-    std::for_each(std::execution::par_unseq, index.begin(), index.end(), [&](const size_t &i) {
-        auto            single_pair = candidate_matcher.match_list_[i * skip_len];
+    std::for_each(std::execution::par, index.begin(), index.end(), [&](const size_t &i) {
+        const auto     &single_pair = candidate_matcher.match_list_[i * skip_len];
         int             vote        = 0;
         Eigen::Matrix3d test_rot;
         Eigen::Vector3d test_t;
         triangle_solver(single_pair, test_t, test_rot);
         for (size_t j = 0; j < candidate_matcher.match_list_.size(); j++) {
-            auto            verify_pair = candidate_matcher.match_list_[j];
+            const auto     &verify_pair = candidate_matcher.match_list_[j];
             Eigen::Vector3d A           = verify_pair.first.binary_A_.location_;
             Eigen::Vector3d A_transform = test_rot * A + test_t;
             Eigen::Vector3d B           = verify_pair.first.binary_B_.location_;
@@ -1596,9 +1662,7 @@ void BtcDescManager::candidate_verify(const BTCMatchList &                      
                 vote++;
             }
         }
-        mylock.lock();
         vote_list[i] = vote;
-        mylock.unlock();
     });
 
     int max_vote_index = 0;
@@ -1609,17 +1673,15 @@ void BtcDescManager::candidate_verify(const BTCMatchList &                      
             max_vote       = vote_list[i];
         }
     }
-    // old 4
     if (max_vote >= 4) {
-        auto            best_pair = candidate_matcher.match_list_[max_vote_index * skip_len];
-        int             vote      = 0;
+        const auto     &best_pair = candidate_matcher.match_list_[max_vote_index * skip_len];
         Eigen::Matrix3d best_rot;
         Eigen::Vector3d best_t;
         triangle_solver(best_pair, best_t, best_rot);
         relative_pose.first  = best_t;
         relative_pose.second = best_rot;
         for (size_t j = 0; j < candidate_matcher.match_list_.size(); j++) {
-            auto            verify_pair = candidate_matcher.match_list_[j];
+            const auto     &verify_pair = candidate_matcher.match_list_[j];
             Eigen::Vector3d A           = verify_pair.first.binary_A_.location_;
             Eigen::Vector3d A_transform = best_rot * A + best_t;
             Eigen::Vector3d B           = verify_pair.first.binary_B_.location_;
@@ -1633,15 +1695,15 @@ void BtcDescManager::candidate_verify(const BTCMatchList &                      
                 sucess_match_list.push_back(verify_pair);
             }
         }
-        verify_score = plane_geometric_verify(
-            plane_cloud_vec_.back(), plane_cloud_vec_[candidate_matcher.match_id_.second], relative_pose);
+        verify_score =
+            plane_geometric_verify(query_planes, plane_cloud_vec_[candidate_matcher.match_id_.second], relative_pose);
     } else {
         verify_score = -1;
     }
     return;
 }
 
-void BtcDescManager::triangle_solver(std::pair<BTC, BTC> &std_pair, Eigen::Vector3d &t, Eigen::Matrix3d &rot) {
+void BtcDescManager::triangle_solver(const std::pair<BTC, BTC> &std_pair, Eigen::Vector3d &t, Eigen::Matrix3d &rot) {
     Eigen::Matrix3d src                          = Eigen::Matrix3d::Zero();
     Eigen::Matrix3d ref                          = Eigen::Matrix3d::Zero();
     src.col(0)                                   = std_pair.first.binary_A_.location_ - std_pair.first.center_;
@@ -1663,9 +1725,9 @@ void BtcDescManager::triangle_solver(std::pair<BTC, BTC> &std_pair, Eigen::Vecto
     t = -rot * std_pair.first.center_ + std_pair.second.center_;
 }
 
-double BtcDescManager::plane_geometric_verify(const pcl::PointCloud<pcl::PointXYZINormal>::Ptr & source_cloud,
-                                              const pcl::PointCloud<pcl::PointXYZINormal>::Ptr & target_cloud,
-                                              const std::pair<Eigen::Vector3d, Eigen::Matrix3d> &transform) {
+double BtcDescManager::plane_geometric_verify(const PlaneCloud::ConstPtr &source_cloud,
+                                              const PlaneCloud::ConstPtr &target_cloud,
+                                              const LoopTransform        &transform) const {
     Eigen::Vector3d                      t   = transform.first;
     Eigen::Matrix3d                      rot = transform.second;
     pcl::KdTreeFLANN<pcl::PointXYZ>::Ptr kd_tree(new pcl::KdTreeFLANN<pcl::PointXYZ>);
@@ -1698,7 +1760,8 @@ double BtcDescManager::plane_geometric_verify(const pcl::PointCloud<pcl::PointXY
         use_search_point.z = pi[2];
         Eigen::Vector3d ni(searchPoint.normal_x, searchPoint.normal_y, searchPoint.normal_z);
         ni = rot * ni;
-        if (kd_tree->nearestKSearch(use_search_point, 1, pointIdxNKNSearch, pointNKNSquaredDistance) > 0) {
+        if (pcl::isFinite(use_search_point) &&
+            kd_tree->nearestKSearch(use_search_point, 1, pointIdxNKNSearch, pointNKNSquaredDistance) > 0) {
             pcl::PointXYZINormal nearstPoint = target_cloud->points[pointIdxNKNSearch[0]];
             Eigen::Vector3d      tpi(nearstPoint.x, nearstPoint.y, nearstPoint.z);
             Eigen::Vector3d      tni(nearstPoint.normal_x, nearstPoint.normal_y, nearstPoint.normal_z);

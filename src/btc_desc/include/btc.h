@@ -14,6 +14,7 @@
 #include <map>
 #include <mutex>
 #include <opencv2/opencv.hpp>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -27,8 +28,8 @@ typedef struct ConfigSetting {
 
     /* for binary descriptor*/
     int   useful_corner_num_ = 30;
-    float plane_merge_normal_thre_;
-    float plane_merge_dis_thre_;
+    float plane_merge_normal_thre_ = 0.1;
+    float plane_merge_dis_thre_    = 0.3;
     float plane_detection_thre_  = 0.01;
     float voxel_size_            = 1.0;
     int   voxel_init_num_        = 10;
@@ -58,8 +59,8 @@ typedef struct ConfigSetting {
     float dis_threshold_        = 0.3;
 
     /* extrinsic for lidar to vehicle*/
-    Eigen::Matrix3d rot_lidar_to_vehicle_;
-    Eigen::Vector3d t_lidar_to_vehicle_;
+    Eigen::Matrix3d rot_lidar_to_vehicle_ = Eigen::Matrix3d::Identity();
+    Eigen::Vector3d t_lidar_to_vehicle_   = Eigen::Vector3d::Zero();
 
     /* for gt file style*/
     int gt_file_style_ = 0;
@@ -199,7 +200,17 @@ public:
 
 void down_sampling_voxel(pcl::PointCloud<pcl::PointXYZI> &pl_feat, double voxel_size);
 
-void load_config_setting(std::string &config_file, ConfigSetting &config_setting);
+void load_config_setting(const std::string &config_file, ConfigSetting &config_setting, bool validate = false);
+
+inline constexpr std::size_t kMaxBtcDatabaseFrames = 20000;
+
+struct BtcQueryMatch {
+    int candidate_id;
+    double score;
+    Eigen::Isometry3d T_map_query;
+};
+
+bool is_rigid_transform(const Eigen::Matrix4d &transform);
 
 double binary_similarity(const BinaryDescriptor &b1, const BinaryDescriptor &b2);
 
@@ -252,7 +263,7 @@ public:
 
     ConfigSetting config_setting_;
 
-    BtcDescManager(ConfigSetting &config_setting) : config_setting_(config_setting){};
+    explicit BtcDescManager(const ConfigSetting &config_setting) : config_setting_(config_setting){};
 
     // if print debug info
     bool print_debug_info_ = false;
@@ -282,6 +293,9 @@ public:
                     std::pair<Eigen::Vector3d, Eigen::Matrix3d> &loop_transform,
                     std::vector<std::pair<BTC, BTC>> &           loop_std_pair);
 
+    // Cross-sequence query against a V2 database. Features live only for this call.
+    std::optional<BtcQueryMatch> QueryOne(const pcl::PointCloud<pcl::PointXYZI>::ConstPtr &input_cloud) const;
+
     // add descriptors to database
     void AddBtcDescs(const std::vector<BTC> &btcs_vec);
 
@@ -295,7 +309,7 @@ public:
     // descriptor retrieval and for the plane-to-plane geometric verification.
     // Files of the old descriptor-only format still load, but leave
     // plane_cloud_vec_ empty and can therefore not verify candidates.
-    bool LoadBtcDatabase(const std::string &file);
+    bool LoadBtcDatabase(const std::string &file, bool require_queryable = false);
 
     // Geometrical optimization by plane-to-plane icp
     void PlaneGeomrtricIcp(const pcl::PointCloud<pcl::PointXYZINormal>::Ptr &source_cloud,
@@ -303,58 +317,69 @@ public:
                            std::pair<Eigen::Vector3d, Eigen::Matrix3d> &     transform);
 
 private:
-    /*Following are sub-processing functions*/
+    using Cloud = pcl::PointCloud<pcl::PointXYZI>;
+    using PlaneCloud = pcl::PointCloud<pcl::PointXYZINormal>;
+    using VoxelMap = std::unordered_map<VOXEL_LOC, std::unique_ptr<OctoTree>>;
+    using MatchPairs = std::vector<std::pair<BTC, BTC>>;
+    using LoopTransform = std::pair<Eigen::Vector3d, Eigen::Matrix3d>;
+
+    struct FrameFeatures {
+        PlaneCloud::Ptr planes{new PlaneCloud};
+        std::vector<BinaryDescriptor> binary;
+        std::vector<BTC> btcs;
+    };
+
+    FrameFeatures extract_frame(const Cloud::ConstPtr &input_cloud, int frame_id, bool online) const;
+    void search(const std::vector<BTC> &btcs, const PlaneCloud::ConstPtr &query_planes, int skip_near,
+                std::pair<int, double> &result, LoopTransform &transform, MatchPairs &pairs) const;
 
     // voxelization and plane detection
-    void init_voxel_map(const pcl::PointCloud<pcl::PointXYZI>::Ptr &input_cloud,
-                        std::unordered_map<VOXEL_LOC, OctoTree *> & voxel_map);
+    void init_voxel_map(const Cloud::ConstPtr &input_cloud, VoxelMap &voxel_map) const;
 
     // acquire planes from voxel_map
-    void get_plane(const std::unordered_map<VOXEL_LOC, OctoTree *> &voxel_map,
-                   pcl::PointCloud<pcl::PointXYZINormal>::Ptr &     plane_cloud);
+    void get_plane(const VoxelMap &voxel_map, PlaneCloud::Ptr &plane_cloud) const;
 
-    void get_project_plane(std::unordered_map<VOXEL_LOC, OctoTree *> &feat_map,
-                           std::vector<std::shared_ptr<Plane>> &      project_plane_list);
+    void get_project_plane(const VoxelMap &feat_map, std::vector<std::shared_ptr<Plane>> &project_plane_list) const;
 
     void merge_plane(std::vector<std::shared_ptr<Plane>> &origin_list,
-                     std::vector<std::shared_ptr<Plane>> &merge_plane_list);
+                     std::vector<std::shared_ptr<Plane>> &merge_plane_list) const;
 
     // extract corner points from pre-build voxel map and clouds
 
-    void binary_extractor(const std::vector<std::shared_ptr<Plane>>   proj_plane_list,
-                          const pcl::PointCloud<pcl::PointXYZI>::Ptr &input_cloud,
-                          std::vector<BinaryDescriptor> &             binary_descriptor_list);
+    void binary_extractor(const std::vector<std::shared_ptr<Plane>> &proj_plane_list, const Cloud::ConstPtr &input_cloud,
+                          std::vector<BinaryDescriptor> &binary_descriptor_list, bool online) const;
 
     void extract_binary(const Eigen::Vector3d &                     project_center,
                         const Eigen::Vector3d &                     project_normal,
-                        const pcl::PointCloud<pcl::PointXYZI>::Ptr &input_cloud,
-                        std::vector<BinaryDescriptor> &             binary_list);
+                        const Cloud::ConstPtr &input_cloud,
+                        std::vector<BinaryDescriptor> &binary_list) const;
 
     // non maximum suppression, to control the number of corners
-    void non_maxi_suppression(std::vector<BinaryDescriptor> &binary_list);
+    void non_maxi_suppression(std::vector<BinaryDescriptor> &binary_list) const;
 
     // build BTCs from corner points.
     void generate_btc(const std::vector<BinaryDescriptor> &binary_list,
                       const int &                          frame_id,
-                      std::vector<BTC> &                   btc_list);
+                      std::vector<BTC> &                   btc_list) const;
 
     // Select a specified number of candidate frames according to the number of
     // BtcDescs rough matches
-    void candidate_selector(const std::vector<BTC> &btcs_vec, std::vector<BTCMatchList> &candidate_matcher_vec);
+    void candidate_selector(const std::vector<BTC> &btcs, int skip_near, std::vector<BTCMatchList> &candidates) const;
 
     // Get the best candidate frame by geometry check
     void candidate_verify(const BTCMatchList &                         candidate_matcher,
+                          const PlaneCloud::ConstPtr &query_planes,
                           double &                                     verify_score,
                           std::pair<Eigen::Vector3d, Eigen::Matrix3d> &relative_pose,
-                          std::vector<std::pair<BTC, BTC>> &           sucess_match_vec);
+                          std::vector<std::pair<BTC, BTC>> &           sucess_match_vec) const;
 
     // Get the transform between a matched std pair
-    void triangle_solver(std::pair<BTC, BTC> &std_pair, Eigen::Vector3d &t, Eigen::Matrix3d &rot);
+    static void triangle_solver(const std::pair<BTC, BTC> &std_pair, Eigen::Vector3d &t, Eigen::Matrix3d &rot);
 
     // Geometrical verification by plane-to-plane icp threshold
-    double plane_geometric_verify(const pcl::PointCloud<pcl::PointXYZINormal>::Ptr & source_cloud,
-                                  const pcl::PointCloud<pcl::PointXYZINormal>::Ptr & target_cloud,
-                                  const std::pair<Eigen::Vector3d, Eigen::Matrix3d> &transform);
+    double plane_geometric_verify(const PlaneCloud::ConstPtr &source_cloud,
+                                  const PlaneCloud::ConstPtr &target_cloud,
+                                  const LoopTransform &transform) const;
 };
 
 #endif  // BTC_H

@@ -1,3 +1,3 @@
 source install/setup.bash
-cd ~/data/campus/
-ros2 bag record -o ~/data/campus/lio_campus1 /Odometry
+cd ~/data/go2/
+ros2 bag record -o ~/data/go2/lio_map /Odometry
