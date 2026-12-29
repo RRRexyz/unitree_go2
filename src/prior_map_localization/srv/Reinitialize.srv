@@ -1,0 +1,18 @@
+string session_id
+uint64 epoch
+string instance_id
+uint64 generation
+uint64 request_id
+geometry_msgs/PoseWithCovarianceStamped seed
+float64 fitness
+float64 rmse_m
+---
+bool accepted
+bool duplicate
+string reason
+string session_id
+uint64 epoch
+string instance_id
+uint64 generation
+uint64 request_id
+int64 applied_ns

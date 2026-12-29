@@ -46,6 +46,12 @@ class BagReader:
         """返回话题的消息类型字符串，如 ``livox_ros_driver2/msg/CustomMsg``。"""
         return self._topic_id_and_type(name)[1]
 
+    def serialization_format(self, name):
+        """返回话题记录时使用的序列化格式。"""
+        topic_id = self._topic_id_and_type(name)[0]
+        return self._con.execute(
+            'SELECT serialization_format FROM topics WHERE id=?', (topic_id,)).fetchone()[0]
+
     def count(self, name):
         """返回话题的消息条数。"""
         topic_id = self._topic_id_and_type(name)[0]

@@ -103,6 +103,8 @@ struct Verified {
     Capture capture;
     Eigen::Isometry3d T_map_body;
     Eigen::Isometry3d T_map_odom;
+    double fitness = 0.0;
+    double rmse_m = 0.0;
 };
 
 struct ConsensusOptions {
@@ -156,6 +158,7 @@ public:
     State state() const { return state_; }
     bool sent() const { return sent_at_.has_value(); }
     bool can_search() const;
+    void reset();
     void waiting();
     void set_prior_ready(bool ready);
     void synchronized();

@@ -341,7 +341,7 @@ const char *icp_rejection(const Refinement                    &refinement,
 
 Verified verified_pose(const Capture &capture, const fast_robust_icp::RelocResult &result) {
     const Eigen::Isometry3d T_map_body(result.transform);
-    return {capture, T_map_body, T_map_body * capture.T_odom_body.inverse()};
+    return {capture, T_map_body, T_map_body * capture.T_odom_body.inverse(), result.fitness, result.rmse};
 }
 
 const char *state_name(State state) {
@@ -368,6 +368,14 @@ const char *state_name(State state) {
 
 bool Handoff::can_search() const {
     return state_ != State::Loading && state_ != State::Standby && !sent() && (dry_run_ || prior_ready_);
+}
+
+void Handoff::reset() {
+    state_ = State::WaitInput;
+    prior_ready_ = false;
+    sent_at_.reset();
+    sent_epoch_ = 0;
+    sent_stamp_ = 0;
 }
 
 void Handoff::waiting() {

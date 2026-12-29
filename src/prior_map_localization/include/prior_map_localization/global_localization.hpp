@@ -25,4 +25,5 @@ bool try_update_map_odom_transform(const PointCloud&        prior_map_in_map,
                                    const Eigen::Isometry3d& T_odom_body,
                                    double                   fov_rad,
                                    double                   fov_far,
-                                   Eigen::Isometry3d&       T_map_odom);
+                                   Eigen::Isometry3d&       T_map_odom,
+                                   RegistrationAtScaleResult* quality = nullptr);

@@ -46,6 +46,8 @@ find_package(geometry_msgs REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
 find_package(pcl_conversions REQUIRED)
 find_package(fast_robust_icp REQUIRED)
+find_package(fast_lio REQUIRED)
+find_package(prior_map_localization REQUIRED)
 
 ## 系统依赖
 find_package(Eigen3 REQUIRED)
@@ -90,7 +92,7 @@ ament_target_dependencies(btc_relocalizer
 target_link_libraries(btc_relocalizer btc_core Eigen3::Eigen OpenMP::OpenMP_CXX Threads::Threads)
 
 add_executable(btc_relocalization_node app/btc_relocalization_node.cpp)
-ament_target_dependencies(btc_relocalization_node rclcpp diagnostic_msgs)
+ament_target_dependencies(btc_relocalization_node rclcpp diagnostic_msgs fast_lio prior_map_localization)
 target_link_libraries(btc_relocalization_node btc_relocalizer)
 
 # ROS2 的 ros2 run 只认 install 空间，必须把可执行文件装到 lib/<pkg> 下

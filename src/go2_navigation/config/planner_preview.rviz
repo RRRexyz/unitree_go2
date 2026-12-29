@@ -1,0 +1,65 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Global Options:
+    Background Color: 39; 45; 51
+    Fixed Frame: map_nav
+    Frame Rate: 30
+  Displays:
+    - Class: rviz_default_plugins/Map
+      Name: Patched Map
+      Enabled: true
+      Color Scheme: map
+      Alpha: 1
+      Topic:
+        Value: /map
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+    - Class: rviz_default_plugins/Pose
+      Name: Robot Pose
+      Enabled: true
+      Shape: Arrow
+      Color: 238; 86; 45
+      Shaft Length: 0.31
+      Shaft Radius: 0.055
+      Head Length: 0.19
+      Head Radius: 0.115
+      Topic:
+        Value: /planner_preview/robot_pose
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+    - Class: rviz_default_plugins/Path
+      Name: Nav2 Global Path
+      Enabled: true
+      Color: 17; 99; 202
+      Alpha: 1
+      Line Style: Billboards
+      Line Width: 0.07
+      Buffer Length: 1
+      Offset:
+        X: 0
+        Y: 0
+        Z: 0.02
+      Topic:
+        Value: /planner_preview/path
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/SetGoal
+      Topic:
+        Value: /planner_preview/goal
+        Reliability Policy: Reliable
+        Durability Policy: Volatile
+  Views:
+    Current:
+      Class: rviz_default_plugins/TopDownOrtho
+      Scale: 65
+      X: 37.4
+      Y: 0.4
+      Target Frame: <Fixed Frame>
+Window Geometry:
+  Width: 1150
+  Height: 755

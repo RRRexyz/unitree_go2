@@ -2,7 +2,10 @@
 
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
+#include <fast_lio/msg/tracking_status.hpp>
 #include <nav_msgs/msg/odometry.hpp>
+#include <prior_map_localization/msg/tracking_status.hpp>
+#include <prior_map_localization/srv/reinitialize.hpp>
 #include <rclcpp/rclcpp.hpp>
 
 #include <algorithm>
@@ -13,6 +16,8 @@
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_set>
+#include <utility>
 
 namespace btc_relocalization {
 namespace {
@@ -37,6 +42,7 @@ std::string full_name(const Endpoint &endpoint) {
 
 struct Settings {
     bool dry_run;
+    bool tracking_recovery;
     std::string setting_path, btc_db_file, map_pcd_file;
     std::string cloud_topic, odometry_topic, initial_pose_topic, localization_topic;
     std::string prior_node, map_frame, odom_frame, body_frame;
@@ -87,6 +93,10 @@ Settings declare_settings(rclcpp::Node &node) {
 
     Settings cfg{};
     cfg.dry_run = node.declare_parameter("dry_run", true);
+    cfg.tracking_recovery = node.declare_parameter("tracking_recovery", false);
+    if (cfg.tracking_recovery && cfg.dry_run) {
+        throw std::invalid_argument("tracking_recovery requires the versioned map handoff");
+    }
     cfg.setting_path = string("setting_path", "");
     cfg.btc_db_file = string("btc_db_file", "");
     cfg.map_pcd_file = string("map_pcd_file", "");
@@ -216,7 +226,7 @@ public:
         const auto qos = rclcpp::QoS(1).reliable().durability_volatile();
         status_pub_ = create_publisher<DiagnosticArray>("~/status", qos);
         verified_pub_ = create_publisher<InitialPose>("~/verified_pose", qos);
-        if (!settings_.dry_run) {
+        if (!settings_.dry_run && !settings_.tracking_recovery) {
             initial_pub_ = create_publisher<InitialPose>(settings_.initial_pose_topic, qos);
         }
         localization_sub_ = create_subscription<Odom>(
@@ -266,7 +276,7 @@ public:
         const auto input_qos = rclcpp::QoS(settings_.sync_queue_size).reliable().durability_volatile();
         cloud_sub_ = create_subscription<CloudMessage>(settings_.cloud_topic, input_qos,
             [this](CloudMessage::ConstSharedPtr msg) {
-                if (handoff_.can_search()) {
+                if (handoff_.can_search() && recovery_stamp_allowed(stamp_ns(msg->header.stamp))) {
                     const auto epoch = sync_.timeline().epoch;
                     on_input(sync_.cloud(std::move(msg), Clock::now()), epoch);
                 }
@@ -275,12 +285,178 @@ public:
             [this](Odom::ConstSharedPtr msg, const rclcpp::MessageInfo &info) { on_odometry(*msg, info); });
         handoff_.waiting();
         reason_ = settings_.dry_run ? "WAIT_SYNC" : "WAIT_SUBSCRIBER";
+        if (settings_.tracking_recovery) {
+            reason_ = "WAIT_TRACKING_GENERATION";
+            seed_serial_ = static_cast<std::uint64_t>(Clock::now().time_since_epoch().count());
+            const auto latched = rclcpp::QoS(1).reliable().transient_local();
+            lio_status_sub_ = create_subscription<LioTracking>("/fast_lio/tracking_status", latched,
+                [this](LioTracking::ConstSharedPtr status) { on_lio_status(*status); });
+            prior_status_sub_ = create_subscription<PriorTracking>("/prior_map_localization/tracking_status", latched,
+                [this](PriorTracking::ConstSharedPtr status) { on_prior_status(*status); });
+            create_seed_client();
+        }
         last_reject_ = settings_.dry_run ? "" : "WAIT_SUBSCRIBER";
         timer_ = create_wall_timer(std::chrono::milliseconds(20), [this] { tick(); });
         emit_status();
     }
 
 private:
+    using LioTracking = fast_lio::msg::TrackingStatus;
+    using PriorTracking = prior_map_localization::msg::TrackingStatus;
+    using Reinitialize = prior_map_localization::srv::Reinitialize;
+
+    struct SeedAttempt {
+        Reinitialize::Request::SharedPtr request;
+        unsigned sends = 0;
+        Clock::time_point retry_at{};
+        bool acknowledged = false;
+    };
+
+    void create_seed_client() {
+        seed_client_ = create_client<Reinitialize>("/prior_map_localization/reinitialize");
+    }
+
+    bool tracking_matches() const {
+        const auto now = Clock::now();
+        return lio_state_ && prior_state_ && lio_state_->state == LioTracking::TRACKING &&
+            lio_state_->first_valid_ns > 0 && lio_state_->session_id == prior_state_->session_id &&
+            lio_state_->epoch == prior_state_->epoch &&
+            now - lio_received_ < std::chrono::milliseconds(750) &&
+            now - prior_received_ < std::chrono::milliseconds(750);
+    }
+
+    bool recovery_stamp_allowed(std::int64_t stamp) const {
+        return !settings_.tracking_recovery ||
+            (tracking_matches() && prior_state_->state == PriorTracking::WAIT_SEED &&
+             stamp >= std::max(lio_state_->first_valid_ns, prior_state_->first_valid_ns));
+    }
+
+    void reset_recovery_search(const std::string &reason) {
+        pending_seed_.reset();
+        handoff_.reset();
+        sync_.reset();
+        consensus_.reset();
+        workers_->update_timeline(sync_.timeline(), false);
+        recovery_ready_ = false;
+        seed_client_.reset();
+        create_seed_client();
+        reason_ = reason;
+        emit_status();
+    }
+
+    void on_lio_status(const LioTracking &status) {
+        if (status.session_id.empty() || retired_lio_.count(status.session_id) ||
+            (lio_state_ && lio_state_->session_id == status.session_id && status.sequence <= lio_state_->sequence)) {
+            return;
+        }
+        const bool invalidated = lio_state_ && (status.session_id != lio_state_->session_id ||
+            status.epoch != lio_state_->epoch ||
+            (lio_state_->state == LioTracking::TRACKING && status.state != LioTracking::TRACKING));
+        if (lio_state_ && lio_state_->session_id != status.session_id) {
+            retired_lio_.insert(lio_state_->session_id);
+        }
+        lio_state_ = status;
+        lio_received_ = Clock::now();
+        if (invalidated) {
+            reset_recovery_search(status.reason);
+        }
+    }
+
+    void on_prior_status(const PriorTracking &status) {
+        if (status.instance_id.empty() || retired_prior_.count(status.instance_id) ||
+            (prior_state_ && prior_state_->instance_id == status.instance_id && status.sequence <= prior_state_->sequence)) {
+            return;
+        }
+        const bool changed = prior_state_ && (status.instance_id != prior_state_->instance_id ||
+            status.session_id != prior_state_->session_id || status.epoch != prior_state_->epoch ||
+            status.generation != prior_state_->generation);
+        if (prior_state_ && prior_state_->instance_id != status.instance_id) {
+            retired_prior_.insert(prior_state_->instance_id);
+        }
+        prior_state_ = status;
+        prior_received_ = Clock::now();
+        if (changed) {
+            reset_recovery_search(status.reason);
+        }
+    }
+
+    void send_seed(Clock::time_point now) {
+        if (!pending_seed_) {
+            return;
+        }
+        auto &seed = *pending_seed_;
+        const auto id = seed.request->request_id;
+        ++seed.sends;
+        seed.retry_at = now + std::chrono::milliseconds(750);
+        if (!seed_client_->service_is_ready()) {
+            return;
+        }
+        seed_client_->async_send_request(seed.request, [this, id](rclcpp::Client<Reinitialize>::SharedFuture result) {
+            if (!pending_seed_ || pending_seed_->request->request_id != id || !tracking_matches()) {
+                return;
+            }
+            const auto reply = result.get();
+            const auto &request = *pending_seed_->request;
+            if (reply->request_id != id || reply->session_id != request.session_id || reply->epoch != request.epoch ||
+                reply->instance_id != request.instance_id || reply->generation != request.generation) {
+                return;
+            }
+            if (reply->accepted && reply->applied_ns == stamp_ns(request.seed.header.stamp)) {
+                pending_seed_->acknowledged = true;
+                pending_seed_->retry_at = Clock::now() + std::chrono::seconds(2);
+                reason_ = "SEED_ACKNOWLEDGED";
+            } else if (reply->reason == "ODOMETRY_NOT_BRACKETED") {
+                // The two subscribers may drain the same DDS stream at different rates.
+                // Retry the identical stamped seed while its generation is still current.
+                pending_seed_->retry_at = Clock::now() + std::chrono::milliseconds(75);
+                reason_ = "WAIT_SEED_ODOMETRY";
+            } else {
+                // The timer clears the rejected attempt and its client.
+                seed_rejection_ = reply->reason;
+            }
+        });
+    }
+
+    void refresh_recovery(Clock::time_point now) {
+        const bool matching = tracking_matches();
+        if (matching && prior_state_->state == PriorTracking::TRACKING && prior_state_->latest_pose_ns > 0 &&
+            prior_state_->request_id > 0) {
+            if (handoff_.state() != State::Standby) {
+                if (pending_seed_ && prior_state_->request_id != pending_seed_->request->request_id) {
+                    return;
+                }
+                handoff_.observe_localization(prior_state_->latest_pose_ns, sync_.timeline().epoch, now);
+                if (handoff_.state() == State::Standby) {
+                    pending_seed_.reset();
+                    consensus_.reset();
+                    workers_->update_timeline(sync_.timeline(), false);
+                    reason_ = "HANDOFF_CONFIRMED";
+                }
+            }
+            return;
+        }
+        if (!matching && (recovery_ready_ || pending_seed_ || handoff_.state() == State::Standby)) {
+            reset_recovery_search("TRACKING_STATUS_UNAVAILABLE");
+        }
+        if (!seed_rejection_.empty()) {
+            reset_recovery_search(std::exchange(seed_rejection_, {}));
+        }
+        if (pending_seed_ && now >= pending_seed_->retry_at) {
+            if (pending_seed_->sends >= 3 || pending_seed_->acknowledged) {
+                reset_recovery_search("SEED_CONFIRMATION_TIMEOUT");
+            } else {
+                send_seed(now);
+            }
+        }
+        const bool ready = matching && prior_state_->state == PriorTracking::WAIT_SEED && seed_client_->service_is_ready();
+        if (ready != recovery_ready_) {
+            recovery_ready_ = ready;
+            handoff_.set_prior_ready(ready);
+            workers_->update_timeline(sync_.timeline(), handoff_.can_search());
+            reason_ = ready ? "WAIT_SYNC" : "WAIT_TRACKING_GENERATION";
+        }
+    }
+
     struct LocalizationObservation {
         std::int64_t stamp;
         std::uint64_t epoch;
@@ -289,7 +465,8 @@ private:
     };
 
     void on_odometry(const Odom &msg, const rclcpp::MessageInfo &info) {
-        if (handoff_.state() == State::Standby) {
+        if (handoff_.state() == State::Standby || pending_seed_ ||
+            !recovery_stamp_allowed(stamp_ns(msg.header.stamp))) {
             return;
         }
         const auto epoch = sync_.timeline().epoch;
@@ -349,7 +526,7 @@ private:
     }
 
     void on_localization(const Odom &msg, const rclcpp::MessageInfo &info) {
-        if (settings_.dry_run || handoff_.state() == State::Standby) {
+        if (settings_.dry_run || settings_.tracking_recovery || handoff_.state() == State::Standby) {
             return;
         }
         const auto stamp = stamp_ns(msg.header.stamp);
@@ -461,6 +638,26 @@ private:
         if (settings_.dry_run) {
             return;
         }
+        if (settings_.tracking_recovery) {
+            if (!recovery_stamp_allowed(verified.capture.stamp_ns) || !recovery_ready_ ||
+                !handoff_.try_send(verified.capture, sync_.timeline(), now, settings_.workers.max_age)) {
+                return;
+            }
+            auto request = std::make_shared<Reinitialize::Request>();
+            request->session_id = prior_state_->session_id;
+            request->epoch = prior_state_->epoch;
+            request->instance_id = prior_state_->instance_id;
+            request->generation = prior_state_->generation;
+            request->request_id = ++seed_serial_;
+            request->seed = msg;
+            request->fitness = verified.fitness;
+            request->rmse_m = verified.rmse_m;
+            pending_seed_ = SeedAttempt{std::move(request)};
+            workers_->update_timeline(sync_.timeline(), false);
+            reason_ = "SEED_SENT";
+            send_seed(now);
+            return;
+        }
         refresh_prior(Clock::now());
         if (rclcpp::ok() && handoff_.try_send(verified.capture, sync_.timeline(), Clock::now(),
                                                settings_.workers.max_age)) {
@@ -479,7 +676,9 @@ private:
 
     void tick() {
         const auto now = Clock::now();
-        if (!settings_.dry_run && handoff_.state() != State::Standby && now >= next_graph_check_) {
+        if (settings_.tracking_recovery) {
+            refresh_recovery(now);
+        } else if (!settings_.dry_run && handoff_.state() != State::Standby && now >= next_graph_check_) {
             refresh_prior(now);
             next_graph_check_ = now + std::chrono::milliseconds(100);
         }
@@ -541,7 +740,13 @@ private:
         const auto &reject = reason_ == "INCONSISTENT" || worker.last_reject.empty() ? last_reject_ : worker.last_reject;
         add("last_reject_reason", reject.empty() ? sync.last_reject : reject);
         add("last_sync_reject", sync.last_reject);
-        add("prior_ready", prior_gid_ ? "true" : "false");
+        add("prior_ready", (settings_.tracking_recovery ? recovery_ready_ : bool(prior_gid_)) ? "true" : "false");
+        if (settings_.tracking_recovery && prior_state_) {
+            add("lio_session", prior_state_->session_id);
+            count("lio_epoch", prior_state_->epoch);
+            count("prior_generation", prior_state_->generation);
+            count("seed_request_id", pending_seed_ ? pending_seed_->request->request_id : prior_state_->request_id);
+        }
         count("epoch", sync_.timeline().epoch);
         count("sent_count", handoff_.sent());
         add("seq", task ? std::to_string(task->capture.seq) : "");
@@ -596,6 +801,17 @@ private:
     std::unique_ptr<fast_robust_icp::Relocalizer> icp_;
     std::optional<Gid> input_gid_;
     std::optional<Gid> prior_gid_;
+    rclcpp::Subscription<LioTracking>::SharedPtr lio_status_sub_;
+    rclcpp::Subscription<PriorTracking>::SharedPtr prior_status_sub_;
+    rclcpp::Client<Reinitialize>::SharedPtr seed_client_;
+    std::optional<LioTracking> lio_state_;
+    std::optional<PriorTracking> prior_state_;
+    std::unordered_set<std::string> retired_lio_, retired_prior_;
+    std::optional<SeedAttempt> pending_seed_;
+    std::string seed_rejection_;
+    Clock::time_point lio_received_{}, prior_received_{};
+    bool recovery_ready_ = false;
+    std::uint64_t seed_serial_ = 0;
     std::optional<LocalizationObservation> last_localization_;
     std::optional<State> last_status_state_;
     Clock::time_point next_graph_check_{};

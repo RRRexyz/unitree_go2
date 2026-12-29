@@ -31,12 +31,21 @@ find_package(PCL REQUIRED COMPONENTS common io filters)
 find_package(geometry_msgs REQUIRED)
 find_package(OpenMP REQUIRED)
 find_package(fast_robust_icp REQUIRED)
+find_package(fast_lio REQUIRED)
+find_package(rosidl_default_generators REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(Qt5 REQUIRED COMPONENTS Widgets)
 find_package(rviz_common REQUIRED)
 find_package(rviz_rendering REQUIRED)
 
 include_directories(include/prior_map_localization)
+
+rosidl_generate_interfaces(${PROJECT_NAME}
+  "msg/TrackingStatus.msg"
+  "srv/Reinitialize.srv"
+  DEPENDENCIES geometry_msgs
+)
+ament_export_dependencies(rosidl_default_runtime)
 
 add_executable(prior_map_localization_node
   src/main.cpp
@@ -51,7 +60,9 @@ ament_target_dependencies(prior_map_localization_node
   tf2_eigen
   tf2_ros
   fast_robust_icp
+  fast_lio
 )
+rosidl_target_interfaces(prior_map_localization_node ${PROJECT_NAME} "rosidl_typesupport_cpp")
 target_link_libraries(prior_map_localization_node 
   ${PCL_LIBRARIES} 
   Eigen3::Eigen

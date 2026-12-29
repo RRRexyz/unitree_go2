@@ -143,7 +143,8 @@ bool try_update_map_odom_transform(const PointCloud&        prior_map_in_map,
                                    const Eigen::Isometry3d& T_odom_body,
                                    double                   fov_rad,
                                    double                   fov_far,
-                                   Eigen::Isometry3d&       T_map_odom) {
+                                   Eigen::Isometry3d&       T_map_odom,
+                                   RegistrationAtScaleResult* quality) {
     constexpr double min_fitness       = 0.95;
     constexpr double max_inlier_rmse_m = 0.25;
 
@@ -157,6 +158,9 @@ bool try_update_map_odom_transform(const PointCloud&        prior_map_in_map,
     }
 
     const auto fine = registration_at_scale(scan_in_body, submap_in_FOV, coarse->T_target_source, 1.0);
+    if (fine && quality) {
+        *quality = *fine;
+    }
     if (!fine || !(fine->fitness > min_fitness && fine->inlier_rmse < max_inlier_rmse_m)) {
         return false;
     }

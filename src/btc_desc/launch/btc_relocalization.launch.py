@@ -9,9 +9,13 @@ from launch_ros.parameter_descriptions import ParameterValue
 
 
 def start_node(context):
-    parameters = {'setting_path': ParameterValue(LaunchConfiguration('setting_path'), value_type=str)}
+    parameters = {
+        'setting_path': ParameterValue(LaunchConfiguration('setting_path'), value_type=str),
+        'use_sim_time': ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool),
+        'tracking_recovery': ParameterValue(LaunchConfiguration('tracking_recovery'), value_type=bool),
+    }
     for name, value_type in (
-        ('btc_db_file', str), ('map_pcd_file', str), ('dry_run', bool), ('method', int),
+        ('btc_db_file', str), ('map_pcd_file', str), ('dry_run', bool), ('method', int), ('icp_rate_hz', float),
     ):
         argument = LaunchConfiguration(name)
         if argument.perform(context):
@@ -36,5 +40,8 @@ def generate_launch_description():
         DeclareLaunchArgument('map_pcd_file', default_value='', description='Override the YAML map path'),
         DeclareLaunchArgument('dry_run', default_value='', description='Override the YAML dry_run setting'),
         DeclareLaunchArgument('method', default_value='', description='Override the YAML method (4 or 5)'),
+        DeclareLaunchArgument('icp_rate_hz', default_value='', description='Override the rate of ICP submissions'),
+        DeclareLaunchArgument('use_sim_time', default_value='false'),
+        DeclareLaunchArgument('tracking_recovery', default_value='false'),
         OpaqueFunction(function=start_node),
     ])

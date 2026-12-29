@@ -1,0 +1,57 @@
+nav_adapter:
+  ros__parameters:
+    # Reference Go2 mounting from bridge/config/lidar_tf.yaml, combined with
+    # the nominal T_IMU_LiDAR in this project's MID360 configuration.
+    # Replace with measured T_body_base_link before enabling physical navigation.
+    body_in_imu_translation: [-0.0606738122091081, -0.013988751710016218, -0.516144694194505]
+    body_in_imu_quaternion_xyzw: [0.008144526195259853, -0.19258250483482214, -0.001598471496531403, 0.9812456830037395]
+    body_calibration_verified: false
+    publish_body_to_base_link: true
+
+    # First stationary t2 body clouds put the IMU about 0.487 m above the floor.
+    initial_imu_height_m: 0.487
+    max_gravity_drift_deg: 5.0
+    max_pose_jump_m: 0.75
+    max_pose_jump_rad: 0.70
+    max_local_gap_s: 0.30
+    local_timeout_s: 0.30
+    scan_timeout_s: 0.30
+    global_timeout_s: 0.50
+    cache_duration_s: 5.0
+    cache_size: 100
+    max_global_tilt_deg: 8.0
+    max_projection_error_m: 0.20
+    projection_radius_m: 5.0
+    projection_height_m: 0.40
+    nominal_scan_time_s: 0.10
+
+    velocity:
+      min_dt_s: 0.01
+      max_dt_s: 0.30
+      max_linear_speed_mps: 3.0
+      max_yaw_rate_radps: 4.0
+      window_size: 3
+
+    scan:
+      bins: 720
+      range_min: 0.30
+      range_max: 20.0
+      min_height: 0.08
+      max_height: 0.80
+      filter_self: true
+      # Provisional rigid body/leg envelope in base_link, for replay marking.
+      self_min: [-0.42, -0.25, -0.35]
+      self_max: [0.42, 0.25, 0.55]
+      min_raw_points: 100
+      min_observed_bins: 36
+
+    ground:
+      estimate: true
+      fixed_z_m: 0.0
+      search_half_height_m: 0.25
+      min_radius_m: 0.55
+      max_radius_m: 3.5
+      bin_height_m: 0.035
+      inlier_height_m: 0.08
+      min_points: 80
+      max_slope_deg: 10.0

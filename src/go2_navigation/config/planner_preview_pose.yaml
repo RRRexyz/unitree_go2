@@ -1,0 +1,31 @@
+schema_version: 1
+source:
+  bag: data/go2/t2.db3
+  bag_sha256: 41b88a8aa8997197fdba4fdeca1ba02edfa9d9d09e03bc2e551f7520dc5ac147
+  first_storage_ns: 1796891647397008226
+  pose_measurement_ns: 1796891766611423254
+  stationary_window:
+    begin_ns: 1796891766341246690
+    end_ns: 1796891766841246690
+    imu_samples: 101
+    max_imu_gap_ns: 6044480
+    gyro_p95_rad_s: 0.030902844625808664
+    acceleration_norm_relative_std: 0.01247155989386647
+    max_local_displacement_m: 0.02039440985635206
+map_image_sha256: ab7a7e8f4bf5bae9e06b373db57c351837cf9c77ff232b3337eb6a0849f542fa
+pose:
+  frame_id: map_nav
+  child_frame_id: base_footprint
+  translation:
+  - 38.141838757778046
+  - 0.19747652951421912
+  - 0.0
+  quaternion_xyzw:
+  - 0.0
+  - 0.0
+  - 0.9983817418391319
+  - 0.05686736816717552
+reference_goal_xy_yaw:
+- 36.75089367095238
+- 0.3564474873509644
+- 3.0277965267936087

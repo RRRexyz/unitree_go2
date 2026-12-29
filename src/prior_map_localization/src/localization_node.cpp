@@ -8,8 +8,10 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
+#include <unistd.h>
 #include <pcl/common/point_tests.h>
 #include <pcl/common/transforms.h>
 #include <pcl/io/pcd_io.h>
@@ -81,30 +83,37 @@ bool LocalizationNode::initialize() {
     auto initial_pose_topic = declare_parameter<std::string>("initial_pose_topic", "/initialpose");
     auto prior_map_path     = declare_parameter<std::string>("prior_map_path", "");
     map_frame_              = declare_parameter<std::string>("map_frame", "map");
+    recovery_enabled_       = declare_parameter<bool>("tracking_recovery", false);
+    correction_timeout_s_   = declare_parameter<double>("tracking.correction_timeout_s", 6.0);
+    if (!std::isfinite(correction_timeout_s_) || correction_timeout_s_ <= 0.0) {
+        throw std::invalid_argument("tracking.correction_timeout_s must be finite and positive");
+    }
 
     // 等待初始位姿和读取地图期间，由订阅队列保留里程计样本。
     auto odometry_sub = create_subscription<OdomType>(
         odometry_topic, odometry_queue_size, [this](OdomType::ConstSharedPtr msg) { on_odometry(std::move(msg)); });
 
-    RCLCPP_INFO(get_logger(), "等待话题 '%s' 上的有效初始位姿", initial_pose_topic.c_str());
-    const auto node = shared_from_this();
-    PoseType   initial_pose_msg;
-    while (rclcpp::ok() && !initial_pose_) {
-        if (rclcpp::wait_for_message(initial_pose_msg, node, initial_pose_topic)) {
-            cache_initial_pose(initial_pose_msg);
+    if (!recovery_enabled_) {
+        RCLCPP_INFO(get_logger(), "等待话题 '%s' 上的有效初始位姿", initial_pose_topic.c_str());
+        const auto node = shared_from_this();
+        PoseType initial_pose_msg;
+        while (rclcpp::ok() && !initial_pose_) {
+            if (rclcpp::wait_for_message(initial_pose_msg, node, initial_pose_topic)) {
+                cache_initial_pose(initial_pose_msg);
+            }
         }
-    }
-    if (!rclcpp::ok()) {
-        return false;
-    }
+        if (!rclcpp::ok()) {
+            return false;
+        }
 
-    if (rclcpp::Time(initial_pose_->header.stamp).nanoseconds() != 0) {
-        // 在加载地图前取出已经收到的样本，保留初始位姿时刻之前的里程计。
-        OdomType            odometry;
-        rclcpp::MessageInfo info;
-        for (std::size_t i = 0; i < odometry_queue_size && odom_frame_.empty() && odometry_sub->take(odometry, info);
-             ++i) {
-            on_odometry(std::make_shared<OdomType>(std::move(odometry)));
+        if (rclcpp::Time(initial_pose_->header.stamp).nanoseconds() != 0) {
+            // 保留初始位姿时刻之前的里程计。
+            OdomType odometry;
+            rclcpp::MessageInfo info;
+            for (std::size_t i = 0; i < odometry_queue_size && odom_frame_.empty() && odometry_sub->take(odometry, info);
+                 ++i) {
+                on_odometry(std::make_shared<OdomType>(std::move(odometry)));
+            }
         }
     }
 
@@ -121,7 +130,11 @@ bool LocalizationNode::initialize() {
     odometry_sub_         = std::move(odometry_sub);
     cloud_registered_sub_ = create_subscription<PointCloudROS2Type>(
         pointcloud_topic, frame_queue_size, [this](PointCloudROS2Type::ConstSharedPtr msg) {
-            const auto frame    = pending_frames_.try_emplace(rclcpp::Time(msg->header.stamp)).first;
+            const rclcpp::Time stamp(msg->header.stamp);
+            if (recovery_enabled_ && !valid_generation_stamp(stamp.nanoseconds())) {
+                return;
+            }
+            const auto frame    = pending_frames_.try_emplace(stamp).first;
             frame->second.cloud = std::move(msg);
             process_frame_if_ready(frame);
         });
@@ -133,6 +146,20 @@ bool LocalizationNode::initialize() {
     localization_timer_ = rclcpp::create_timer(
         this, get_clock(), std::chrono::seconds(2), [this] { run_global_localization(); }, registration_group_);
 
+    if (recovery_enabled_) {
+        instance_id_ = std::to_string(std::chrono::system_clock::now().time_since_epoch().count())
+            + "-" + std::to_string(getpid());
+        const auto qos = rclcpp::QoS(1).reliable().transient_local();
+        tracking_pub_ = create_publisher<Tracking>("/prior_map_localization/tracking_status", qos);
+        tracking_sub_ = create_subscription<LioTracking>(
+            "/fast_lio/tracking_status", qos, [this](LioTracking::ConstSharedPtr msg) { on_lio_status(*msg); });
+        reinitialize_service_ = create_service<Reinitialize>("/prior_map_localization/reinitialize",
+            [this](const Reinitialize::Request::SharedPtr request, Reinitialize::Response::SharedPtr response) {
+                reinitialize(*request, *response);
+            });
+        tracking_timer_ = create_wall_timer(std::chrono::milliseconds(200), [this] { tick_tracking_status(); });
+        publish_tracking_status();
+    }
     RCLCPP_INFO(get_logger(), "prior_map_localization_node初始化完成");
     return true;
 }
@@ -153,8 +180,19 @@ void LocalizationNode::on_odometry(OdomType::ConstSharedPtr msg) {
         return;
     }
     const rclcpp::Time stamp(msg->header.stamp);
+    if (recovery_enabled_ && (!valid_generation_stamp(stamp.nanoseconds()) ||
+        (latest_odometry_ && stamp <= rclcpp::Time(latest_odometry_->message->header.stamp)))) {
+        return;
+    }
     sample.message = std::move(msg);
-    cache_initial_odometry(sample);
+    if (recovery_enabled_) {
+        seed_odometry_.emplace(stamp.nanoseconds(), sample);
+        while (seed_odometry_.size() > odometry_queue_size) {
+            seed_odometry_.erase(seed_odometry_.begin());
+        }
+    } else {
+        cache_initial_odometry(sample);
+    }
     if (!latest_odometry_ || stamp >= rclcpp::Time(latest_odometry_->message->header.stamp)) {
         latest_odometry_ = sample;
     }
@@ -202,7 +240,7 @@ void LocalizationNode::process_frame_if_ready(PendingFrames::iterator frame) {
     scan_in_body.header.frame_id = odometry_msg.child_frame_id;
     scan_in_body.header.stamp    = static_cast<std::uint64_t>(stamp.nanoseconds() / 1000);  // PCL 使用微秒。
 
-    if (odom_frame_.empty() && rclcpp::Time(initial_pose_->header.stamp).nanoseconds() == 0) {
+    if (odom_frame_.empty() && initial_pose_ && rclcpp::Time(initial_pose_->header.stamp).nanoseconds() == 0) {
         initialize_map_odom(odometry->T_odom_body, odometry_msg);
     }
     auto synchronized_frame = std::make_shared<const SynchronizedFrame>(
@@ -281,10 +319,12 @@ void LocalizationNode::initialize_map_odom(const Eigen::Isometry3d& T_odom_body_
 void LocalizationNode::run_global_localization() {
     std::shared_ptr<const SynchronizedFrame> frame;
     std::optional<Eigen::Isometry3d>         T_map_odom;
+    std::uint64_t generation;
     {
         const std::lock_guard lock(localization_mutex_);
         frame      = latest_frame_;
         T_map_odom = T_map_odom_;
+        generation = generation_;
     }
     if (!frame || (last_processed_frame_stamp_ && frame->stamp == *last_processed_frame_stamp_)) {
         return;
@@ -298,24 +338,49 @@ void LocalizationNode::run_global_localization() {
     const double     fov_rad    = 2.0 * std::acos(-1.0);
     constexpr double fov_far    = 150.0;
     last_processed_frame_stamp_ = frame->stamp;
-    if (try_update_map_odom_transform(
-            *prior_map_, frame->scan_in_body, frame->odometry.T_odom_body, fov_rad, fov_far, *T_map_odom)) {
-        {
-            const std::lock_guard lock(localization_mutex_);
-            T_map_odom_ = *T_map_odom;
+    RegistrationAtScaleResult quality;
+    const bool corrected = try_update_map_odom_transform(
+        *prior_map_, frame->scan_in_body, frame->odometry.T_odom_body, fov_rad, fov_far, *T_map_odom, &quality);
+    {
+        const std::lock_guard lock(localization_mutex_);
+        if (generation != generation_ || !T_map_odom_) {
+            return;
         }
-        RCLCPP_INFO(get_logger(), "全局定位纠正成功，扫描时标 %.9f", frame->stamp.seconds());
+        fitness_ = quality.fitness;
+        rmse_m_ = std::isfinite(quality.inlier_rmse) ? quality.inlier_rmse : -1.0;
+        if (!corrected) {
+            ++correction_failures_;
+            return;
+        }
+        if (recovery_enabled_) {
+            const auto current = *T_map_odom_ * frame->odometry.T_odom_body;
+            const auto proposed = *T_map_odom * frame->odometry.T_odom_body;
+            if ((proposed.translation() - current.translation()).norm() > 0.75 ||
+                Eigen::Quaterniond(current.linear()).angularDistance(Eigen::Quaterniond(proposed.linear())) > 0.25) {
+                // Disallow publication as soon as the registration thread detects the jump.
+                T_map_odom_.reset();
+                correction_fault_ = "GLOBAL_CORRECTION_JUMP";
+                return;
+            }
+        }
+        T_map_odom_ = *T_map_odom;
+        last_correction_ns_ = frame->stamp.nanoseconds();
+        correction_received_ = Steady::now();
+        correction_failures_ = 0;
     }
+    RCLCPP_INFO(get_logger(), "全局定位纠正成功，扫描时标 %.9f", frame->stamp.seconds());
 }
 
 void LocalizationNode::publish_localization() {
-    if (!latest_odometry_) {
+    if (!latest_odometry_ || (recovery_enabled_ && !lio_is_healthy())) {
         return;
     }
     const auto& odometry = *latest_odometry_->message;
     // 同一里程计时标重复发送同一个位姿。异步地图纠正随下一条新里程计生效。
     if (last_localization_ && last_localization_->header.stamp == odometry.header.stamp) {
-        localization_pub_->publish(*last_localization_);
+        if (!recovery_enabled_) {
+            localization_pub_->publish(*last_localization_);
+        }
         return;
     }
     std::optional<Eigen::Isometry3d> T_map_odom;
@@ -342,6 +407,197 @@ void LocalizationNode::publish_localization() {
     map_odom_broadcaster_->sendTransform(map_odom_tf);
     localization_pub_->publish(localization);
     last_localization_ = std::move(localization);
+}
+
+bool LocalizationNode::lio_is_healthy() const {
+    return lio_status_ && lio_status_->state == LioTracking::TRACKING && lio_status_->first_valid_ns > 0 &&
+        Steady::now() - lio_received_ < std::chrono::milliseconds(750);
+}
+
+bool LocalizationNode::valid_generation_stamp(std::int64_t stamp) const {
+    return stamp > 0 && lio_is_healthy() && stamp >= first_seed_ns_;
+}
+
+void LocalizationNode::reset_localization(std::string reason, std::int64_t floor_ns) {
+    {
+        const std::lock_guard lock(localization_mutex_);
+        ++generation_;
+        T_map_odom_.reset();
+        latest_frame_.reset();
+        last_correction_ns_ = 0;
+        correction_fault_.clear();
+        correction_failures_ = 0;
+        fitness_ = 0.0;
+        rmse_m_ = -1.0;
+    }
+    first_seed_ns_ = floor_ns;
+    seed_odometry_.clear();
+    pending_frames_.clear();
+    latest_odometry_.reset();
+    last_localization_.reset();
+    accepted_seed_.reset();
+    odom_frame_.clear();
+    body_frame_.clear();
+    recovery_reason_ = std::move(reason);
+    RCLCPP_WARN(get_logger(), "Global localization invalidated generation=%lu reason=%s",
+                static_cast<unsigned long>(generation_), recovery_reason_.c_str());
+}
+
+void LocalizationNode::on_lio_status(const LioTracking& status) {
+    if (status.session_id.empty() || retired_lio_sessions_.count(status.session_id) ||
+        (lio_status_ && status.session_id == lio_status_->session_id && status.sequence <= lio_status_->sequence)) {
+        return;
+    }
+    const bool different = !lio_status_ || status.session_id != lio_status_->session_id ||
+        status.epoch != lio_status_->epoch;
+    if (lio_status_ && status.session_id != lio_status_->session_id) {
+        retired_lio_sessions_.insert(lio_status_->session_id);
+    }
+    lio_status_ = status;
+    lio_received_ = Steady::now();
+    const bool healthy = lio_is_healthy();
+    if (different || (!healthy && lio_was_healthy_)) {
+        reset_localization(healthy ? "WAIT_SEED" : status.reason, status.first_valid_ns);
+    }
+    if (healthy && !lio_was_healthy_) {
+        first_seed_ns_ = std::max(first_seed_ns_, status.first_valid_ns);
+        recovery_reason_ = "WAIT_SEED";
+    }
+    if (different || healthy != lio_was_healthy_) {
+        publish_tracking_status();
+    }
+    lio_was_healthy_ = healthy;
+}
+
+void LocalizationNode::tick_tracking_status() {
+    if (!lio_is_healthy() && lio_was_healthy_) {
+        lio_was_healthy_ = false;
+        reset_localization("LIO_HEARTBEAT_TIMEOUT", first_seed_ns_);
+    } else if (lio_is_healthy()) {
+        const auto latest = latest_odometry_ ? rclcpp::Time(latest_odometry_->message->header.stamp).nanoseconds() : 0;
+        std::string fault;
+        {
+            const std::lock_guard lock(localization_mutex_);
+            fault = correction_fault_;
+            if (T_map_odom_ && (Steady::now() - correction_received_ > std::chrono::duration<double>(correction_timeout_s_)
+                || (latest - last_correction_ns_) * 1e-9 > correction_timeout_s_)) {
+                fault = "GLOBAL_CORRECTION_TIMEOUT";
+            }
+        }
+        if (!fault.empty()) {
+            reset_localization(std::move(fault), std::max(first_seed_ns_, latest + 1));
+        }
+    }
+    publish_tracking_status();
+}
+
+void LocalizationNode::publish_tracking_status() {
+    Tracking status;
+    if (lio_status_) {
+        status.session_id = lio_status_->session_id;
+        status.epoch = lio_status_->epoch;
+    }
+    status.instance_id = instance_id_;
+    status.sequence = ++status_sequence_;
+    status.first_valid_ns = first_seed_ns_;
+    status.latest_pose_ns = last_localization_ ? rclcpp::Time(last_localization_->header.stamp).nanoseconds() : 0;
+    status.request_id = accepted_seed_ ? accepted_seed_->request_id : 0;
+    {
+        const std::lock_guard lock(localization_mutex_);
+        status.generation = generation_;
+        status.state = !lio_is_healthy() ? Tracking::WAIT_LIO :
+            T_map_odom_ ? Tracking::TRACKING : Tracking::WAIT_SEED;
+        status.reason = correction_fault_.empty() ? recovery_reason_ : correction_fault_;
+        status.last_correction_ns = last_correction_ns_;
+        status.fitness = fitness_;
+        status.rmse_m = rmse_m_;
+        status.consecutive_failures = correction_failures_;
+    }
+    tracking_pub_->publish(status);
+}
+
+void LocalizationNode::reinitialize(const Reinitialize::Request& request, Reinitialize::Response& response) {
+    response.session_id = request.session_id;
+    response.epoch = request.epoch;
+    response.instance_id = request.instance_id;
+    response.generation = request.generation;
+    response.request_id = request.request_id;
+    response.reason = "WRONG_GENERATION";
+    if (!lio_is_healthy() || request.session_id != lio_status_->session_id || request.epoch != lio_status_->epoch ||
+        request.instance_id != instance_id_ || request.generation != generation_ || !request.request_id) {
+        return;
+    }
+    if (accepted_seed_) {
+        response.duplicate = *accepted_seed_ == request;
+        response.accepted = response.duplicate;
+        response.reason = response.duplicate ? "ALREADY_APPLIED" : "GENERATION_ALREADY_SEEDED";
+        if (response.accepted) {
+            response.applied_ns = rclcpp::Time(accepted_seed_->seed.header.stamp).nanoseconds();
+        }
+        return;
+    }
+    response.reason = "INVALID_SEED";
+    if (!std::isfinite(request.fitness) || request.fitness < 0.8 || request.fitness > 1.0 ||
+        !std::isfinite(request.rmse_m) || request.rmse_m < 0.0 || request.rmse_m > 0.25) {
+        return;
+    }
+    cache_initial_pose(request.seed);
+    auto seed = std::exchange(initial_pose_, std::nullopt);
+    if (!seed) {
+        return;
+    }
+    const auto stamp = rclcpp::Time(seed->header.stamp).nanoseconds();
+    response.reason = "STALE_SEED";
+    if (!valid_generation_stamp(stamp) ||
+        (!seed_odometry_.empty() && seed_odometry_.rbegin()->first - stamp > 2000000000LL) ||
+        (get_clock()->ros_time_is_active() && get_clock()->now().nanoseconds() - stamp > 2500000000LL)) {
+        return;
+    }
+
+    const auto after = seed_odometry_.lower_bound(stamp);
+    response.reason = "ODOMETRY_NOT_BRACKETED";
+    if (after == seed_odometry_.end()) {
+        return;
+    }
+    Eigen::Isometry3d local_pose = after->second.T_odom_body;
+    const auto &odometry = *after->second.message;
+    if (after->first != stamp) {
+        if (after == seed_odometry_.begin()) {
+            return;
+        }
+        const auto before = std::prev(after);
+        const auto interval = after->first - before->first;
+        if (interval > 200000000 || before->second.message->header.frame_id != odometry.header.frame_id ||
+            before->second.message->child_frame_id != odometry.child_frame_id) {
+            return;
+        }
+        const double ratio = static_cast<double>(stamp - before->first) / interval;
+        const auto &a = before->second.T_odom_body;
+        local_pose.linear() = Eigen::Quaterniond(a.linear()).slerp(ratio, Eigen::Quaterniond(local_pose.linear()))
+            .toRotationMatrix();
+        local_pose.translation() = ((1.0 - ratio) * a.translation() + ratio * local_pose.translation()).eval();
+    }
+    odom_frame_ = odometry.header.frame_id;
+    body_frame_ = odometry.child_frame_id;
+    Eigen::Isometry3d global_pose;
+    tf2::fromMsg(seed->pose.pose, global_pose);
+    {
+        const std::lock_guard lock(localization_mutex_);
+        T_map_odom_ = global_pose * local_pose.inverse();
+        last_correction_ns_ = stamp;
+        correction_received_ = Steady::now();
+        fitness_ = request.fitness;
+        rmse_m_ = request.rmse_m;
+    }
+    accepted_seed_ = request;
+    recovery_reason_ = "SEEDED";
+    response.accepted = true;
+    response.reason = "APPLIED";
+    response.applied_ns = stamp;
+    RCLCPP_INFO(get_logger(), "Applied global seed epoch=%lu generation=%lu request=%lu stamp_ns=%ld",
+                static_cast<unsigned long>(request.epoch), static_cast<unsigned long>(generation_),
+                static_cast<unsigned long>(request.request_id), static_cast<long>(stamp));
+    publish_tracking_status();
 }
 
 void LocalizationNode::cache_initial_pose(const PoseType& msg) {

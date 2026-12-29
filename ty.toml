@@ -1,5 +1,11 @@
 [[overrides]]
-include = ["src/FAST_LIO/scripts/merge_pcd.py"]
+include = [
+    "src/FAST_LIO/scripts/merge_pcd.py",
+    "src/go2_navigation/go2_navigation/build_map.py",
+    "src/go2_navigation/go2_navigation/map_editor.py",
+    "src/go2_navigation/go2_navigation/map_editing.py",
+    "src/go2_navigation/go2_navigation/map_io.py",
+]
 
 [overrides.rules]
 # Newer NumPy stubs or an active ROS 2 environment can make these suppressions unnecessary.
@@ -8,5 +14,6 @@ unused-ignore-comment = "ignore"
 [environment]
 extra-paths = [
     "/opt/ros/foxy/lib/python3.8/site-packages",
-    "/opt/ros/foxy/local/lib/python3.8/dist-packages",
+    "src/go2_navigation",
+    "src/ros2bag_extract",
 ]

@@ -8,6 +8,7 @@ from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch.conditions import IfCondition
 
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description():
@@ -21,6 +22,8 @@ def generate_launch_description():
     config_file = LaunchConfiguration('config_file')
     rviz_use = LaunchConfiguration('rviz')
     rviz_cfg = LaunchConfiguration('rviz_cfg')
+    imu_queue_depth = LaunchConfiguration('imu_queue_depth')
+    pointcloud_queue_depth = LaunchConfiguration('pointcloud_queue_depth')
 
     declare_use_sim_time_cmd = DeclareLaunchArgument(
         'use_sim_time', default_value='false',
@@ -42,12 +45,27 @@ def generate_launch_description():
         'rviz_cfg', default_value=default_rviz_config_path,
         description='RViz config file path'
     )
+    declare_imu_queue_depth_cmd = DeclareLaunchArgument(
+        'imu_queue_depth', default_value='10',
+        description='Reliable IMU subscription history depth'
+    )
+    declare_pointcloud_queue_depth_cmd = DeclareLaunchArgument(
+        'pointcloud_queue_depth', default_value='5',
+        description='Best-effort PointCloud2 subscription history depth'
+    )
+    declare_recovery = DeclareLaunchArgument(
+        'tracking_recovery', default_value='false',
+        description='Use measured MID360 point times and guarded tracking recovery'
+    )
 
     fast_lio_node = Node(
         package='fast_lio',
         executable='fastlio_mapping',
         parameters=[PathJoinSubstitution([config_path, config_file]),
-                    {'use_sim_time': use_sim_time}],
+                    {'use_sim_time': use_sim_time,
+                     'common.imu_queue_depth': ParameterValue(imu_queue_depth, value_type=int),
+                     'common.pointcloud_queue_depth': ParameterValue(pointcloud_queue_depth, value_type=int),
+                     'tracking_recovery': ParameterValue(LaunchConfiguration('tracking_recovery'), value_type=bool)}],
         output='screen'
     )
     rviz_node = Node(
@@ -63,6 +81,9 @@ def generate_launch_description():
     ld.add_action(decalre_config_file_cmd)
     ld.add_action(declare_rviz_cmd)
     ld.add_action(declare_rviz_config_path_cmd)
+    ld.add_action(declare_imu_queue_depth_cmd)
+    ld.add_action(declare_pointcloud_queue_depth_cmd)
+    ld.add_action(declare_recovery)
 
     ld.add_action(fast_lio_node)
     ld.add_action(rviz_node)

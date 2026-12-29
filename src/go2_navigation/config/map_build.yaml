@@ -1,0 +1,47 @@
+# map.pcd and the original map.db3 / lio_map / btc_input/map data share this frame.
+# Gravity is the normalized mean of the first 200 mapping IMU samples.
+up_map: [-0.37816512050527473, -0.014832203490469075, 0.9256193317843185]
+x_reference_map: [1.0, 0.0, 0.0]
+# The floor near the mapping start is about 0.50 m below the initial origin.
+origin_map: [0.18908256025263737, 0.007416101745234538, -0.46280966589215927]
+
+# Use all registered mapping poses and their observation reach by default.
+# Set [xmin, ymin, xmax, ymax] in map_nav to generate a specific region.
+bounds: null
+resolution: 0.10
+ground_cell_size: 0.50
+
+# Raw mapping scans have a near-field floor about 0.54 m below the LiDAR.
+lidar_height_m: 0.54
+ground_search_half_height_m: 0.24
+ground_fit_min_radius_m: 0.55
+ground_fit_max_radius_m: 3.5
+ground_fit_inlier_m: 0.08
+ground_fit_max_slope_deg: 10.0
+ground_fit_min_points: 80
+ground_observation_radius_m: 8.0
+ground_return_tolerance_m: 0.075
+ground_max_height_spread_m: 0.25
+ground_max_neighbor_step_m: 0.18
+ground_min_observations: 2
+map_ground_tolerance_m: 0.18
+
+# The registered PCD proposes obstacles. Confirm them with separate raw frames
+# before marking them occupied. Unconfirmed cells still need floor evidence.
+obstacle_ground_extrapolation_m: 2.0
+obstacle_min_height_m: 0.18
+obstacle_max_height_m: 0.80
+obstacle_min_points: 1
+obstacle_observation_radius_m: 12.0
+obstacle_match_xy_m: 0.06
+obstacle_match_height_m: 0.10
+obstacle_min_observations: 3
+obstacle_min_observation_span_s: 0.35
+free_min_observations: 2
+trajectory_free_radius_m: 0.18
+
+# Nominal rigid relationships used by the extracted mapping trajectory.
+lidar_in_imu_translation: [-0.011, -0.02329, 0.04412]
+lidar_in_imu_quaternion_xyzw: [0.0, 0.0, 0.0, 1.0]
+body_in_imu_translation: [-0.0606738122091081, -0.013988751710016218, -0.516144694194505]
+body_in_imu_quaternion_xyzw: [0.008144526195259853, -0.19258250483482214, -0.001598471496531403, 0.9812456830037395]
