@@ -1,34 +1,19 @@
-# 机器人基于先验地图的重定位与持续跟踪定位
+# Go2 离线建图、建库与在线重定位
 
-## 实现功能
+在同一场景中，先用一段 MID360 录包生成 FAST-LIO 先验地图和 BTC 描述子库。在线运行时，系统用新一段雷达和 IMU 数据完成重定位，并持续输出机器人在 `map` 坐标系下的位姿。
 
-在有机器人对某场景的先验扫描数据的情况下，计算并存储各子地图的BTC描述子。当将机器人再次置于该场景中任意位置，根据当前的扫描数据进行回环检测，再进行快速鲁棒ICP获取较为准确的初始位姿，并基于该初值进行持续定位。
+## 环境与编译
 
-## 运行环境
+运行环境为 Ubuntu 20.04（可用 WSL 2）和 ROS 2 Foxy，需要 `colcon`、rosbag2 和 RViz 2。工作区包含 `livox_ros_driver2`、`fast_lio`、`ros2bag_extract`、`btc_desc`、`fast_robust_icp` 和 `prior_map_localization`。
 
-- 操作系统：Ubuntu 20.04
-- 中间件：ROS 2 Foxy（构建工具 `colcon`，包类型 `ament_cmake`）
-- 第三方库：PCL、OpenCV、Eigen、Ceres、TBB
-- 外部依赖：Livox SDK2（不属于 ROS 包，也不在仓库内，需要**手动编译并安装到系统**，见下方[编译](#编译)一节）
-- 工作区内的功能包：
-  - `btc_desc`：BTC 描述子建库与回环查询（一次性批处理节点）
-  - `fast_robust_icp`：快速鲁棒 ICP 配准，为回环结果求较准的初始位姿（参数全部经 `ros2 launch` 传入，支持 `.ply` / `.obj` / `.pcd` 输入）；批量模式 `fricp_reloc_node` 直接读回环 CSV、逐帧输出位姿
-  - `FAST_LIO`：激光惯性里程计（FAST-LIO 的 ROS 2 版本），依赖 `livox_ros_driver2`
-  - `livox_ros_driver2`：Livox 雷达 ROS 2 驱动，提供 `FAST_LIO` 使用的 `CustomMsg` 消息类型
-
-## 编译
-
-### 1. 安装基础依赖
-
-安装依赖（Ubuntu 20.04 + ROS 2 Foxy）：
+安装基础依赖。
 
 ```bash
-sudo apt install libpcl-dev libopencv-dev libeigen3-dev libceres-dev libtbb-dev
+sudo apt install libpcl-dev libopencv-dev libeigen3-dev libceres-dev libtbb-dev \
+  libapr1-dev qtbase5-dev python3-numpy python3-yaml
 ```
 
-### 2. 手动编译安装 Livox SDK2
-
-`livox_ros_driver2` 依赖 Livox 官方 C++ SDK（[Livox-SDK2](https://github.com/Livox-SDK/Livox-SDK2)）。它不是 ROS 包，也没有随本仓库提供，需要**外部手动下载、编译并安装**到系统（默认安装到 `/usr/local`）：
+`livox_ros_driver2` 依赖单独安装的 Livox SDK2。在工作区外下载并编译 SDK，默认安装到 `/usr/local`。[Livox-SDK2](https://github.com/Livox-SDK/Livox-SDK2)
 
 ```bash
 git clone https://github.com/Livox-SDK/Livox-SDK2.git
@@ -36,223 +21,105 @@ cd Livox-SDK2
 mkdir -p build && cd build
 cmake .. && make -j"$(nproc)"
 sudo make install
+ls /usr/local/lib/liblivox_lidar_sdk_shared.so /usr/local/include/livox_lidar_def.h
 ```
 
-安装完成后确认以下两个文件存在（`livox_ros_driver2` 的 CMake 会直接到 `/usr/local` 下查找它们，缺一会编译失败）：
-
-```bash
-ls /usr/local/lib/liblivox_lidar_sdk_static.a /usr/local/include/livox_lidar_def.h
-```
-
-> SDK2 只需安装一次；如果之后重装或升级了 Livox SDK2，需要重新编译 `livox_ros_driver2` 和 `fast_lio`。
-
-### 3. 编译工作区
-
-`livox_ros_driver2` 的源码已经放在 `src/livox_ros_driver2`，和 `btc_desc`、`FAST_LIO` 一起用 `colcon` 编译即可，不需要再单独安装驱动：
+回到仓库根目录编译工作区。驱动源码已放在 `src/livox_ros_driver2`，`colcon` 会按依赖顺序构建。
 
 ```bash
 source /opt/ros/foxy/setup.bash
-cd <仓库根目录>   # src/ 的上一层
-colcon build
+colcon build --symlink-install
 source install/setup.bash
 ```
 
-如果只想编译 FAST-LIO（`colcon` 会自动先编译它依赖的 `livox_ros_driver2`）：
+以下命令均从仓库根目录的 Bash 终端执行。新终端先加载 Foxy 环境，启动脚本会自行加载 `install/setup.bash`。
+
+## 离线建图与建库
+
+### 1. 准备建图录包
+
+示例将建图包放在 `~/data/go2/map.db3`。`mid360.yaml` 和 `mid360_localization.yaml` 使用 `preprocess.lidar_type: 4`，因此建图和重定位的录包都需要含有 `/livox/lidar`（`sensor_msgs/msg/PointCloud2`）和 `/livox/imu`（`sensor_msgs/msg/Imu`）。
+
+实机采集时，在两个终端分别运行 `bash scripts/show_lidar.sh` 和 `bash scripts/record_lidar.sh`。前者启动 MID360 并预览 `PointCloud2`，后者录制点云和 IMU。停止录包后，将生成的 `.db3` 放到上面的建图包路径。WSL 2 镜像网络、防火墙和雷达 IP 的配置见 [MID360 网络配置](src/livox_ros_driver2/docs/mid360-network-setup.md)。
+
+### 2. 回放建图并录制里程计
+
+在三个终端依次启动，等 FAST-LIO 和录包节点就绪后再回放。
+
+1. `bash scripts/1-mapping.sh` 启动 FAST-LIO，加载 `mid360.yaml` 并打开 RViz。
+2. `bash scripts/3-record.sh` 将 `/Odometry` 录到 `~/data/go2/lio_map/`。录包输出需要是新目录。
+3. `bash scripts/2-play.sh` 回放 `~/data/go2/map.db3`。
+
+回放结束后按 `Ctrl+C` 正常停止录包和 FAST-LIO。FAST-LIO 在 `src/FAST_LIO/PCD/` 中分批写出 `scans_1.pcd` 等文件，退出时如有剩余点，会写入 `scans.pcd`。重新建图前先归档上一轮的 PCD 分片和地图，合图时仅使用本轮分片。
+
+### 3. 提取点云和位姿，生成 BTC 库
+
+[`scripts/4-extract.sh`](scripts/4-extract.sh) 提取逐帧点云和位姿，[`scripts/5-btc_makedb.sh`](scripts/5-btc_makedb.sh) 生成描述子库。这两个脚本使用 `/home/rex/data/go2`。其他机器可用以下等价命令，按实际目录设置 `go2_data_dir`。
 
 ```bash
-colcon build --packages-up-to fast_lio
+source install/setup.bash
+go2_data_dir="$HOME/data/go2"
+ros2 run ros2bag_extract extract \
+  --bag "$go2_data_dir/map.db3" --odom-bag "$go2_data_dir/lio_map" \
+  --out "$go2_data_dir/btc_input" --name map
+ros2 launch btc_desc btc_desc_get.launch.py data_root:="$go2_data_dir/btc_input"
 ```
 
-> 不要单独执行 `colcon build --packages-select fast_lio`：此时工作区还没有 `livox_ros_driver2` 的安装前缀，CMake 的 `find_package(livox_ros_driver2 REQUIRED)` 会失败。
+`extract` 按时间戳匹配雷达帧与 `/Odometry`，应用雷达到 IMU 的外参，再将 `velodyne/000000.pcd` 等点云与 `pose.txt` 写到 `btc_input/map/`。默认采用 MID360 标称外参，匹配时间差超过 30 ms 的雷达帧会被丢弃。自定义外参可通过 `--extrinsic` 指定。[提取工具说明](src/ros2bag_extract/README.md)
 
-## 运行
+`btc_desc_get.launch.py` 读取 `data_root` 下的 `map/` 序列，输出 `btc_input/map/btc_db.bin`。已有数据库需要重建时，在建库命令末尾加 `force_rebuild:=true`。
 
-### FAST-LIO 建图
+### 4. 合并先验地图
 
-先启动 Livox 驱动（以 MID360 为例），再启动 FAST-LIO：
+`bash scripts/6-merge.sh` 将本轮编号分片和 `scans.pcd` 合并，以 0.2 米体素下采样，输出 `src/FAST_LIO/PCD/map.pcd`。如果本轮只有编号分片，用下面的命令合并。
 
 ```bash
-ros2 launch livox_ros_driver2 msg_MID360_launch.py
-ros2 launch fast_lio mapping.launch.py
+source install/setup.bash
+ros2 run fast_lio merge_pcd src/FAST_LIO/PCD --voxel-size 0.2
 ```
 
-`mapping.launch.py` 默认加载 `config/mid360.yaml`，可用 `config_file:=avia.yaml` 切换雷达型号（可选 `avia`、`horizon`、`mid360`、`ouster64`、`velodyne`），加 `rviz:=false` 可关闭 RViz。
+合图输出需要是新文件。已有 `map.pcd` 时，可先归档旧地图。
 
-建图结束并加载工作区环境后，可以用 0.2 米体素合并 `scans_1.pcd`、`scans_2.pcd` 等分片，缩小地图文件。
+## 在线重定位与持续定位
+
+### 1. 准备在线输入
+
+| 默认路径 | 来源 |
+| --- | --- |
+| `src/FAST_LIO/PCD/map.pcd` | 离线合并的先验点云地图 |
+| `data/go2/btc_db.bin` | 从 `~/data/go2/btc_input/map/btc_db.bin` 复制的 BTC 描述子库 |
+| `data/go2/t2.db3` | 同一场景的重定位录包，用于回放验证 |
+
+用同一次 FAST-LIO 建图生成的地图和 BTC 库，使两者共享同一坐标系。下面的命令把建库产物放到在线脚本读取的位置。
 
 ```bash
-ros2 run fast_lio merge_pcd src/FAST_LIO/PCD --include-tail --voxel-size 0.2
+mkdir -p data/go2
+cp "$HOME/data/go2/btc_input/map/btc_db.bin" data/go2/btc_db.bin
 ```
 
-本次建图也生成了 `scans.pcd` 时，用 `--include-tail` 一起合并。体素边长越大，地图通常越小。下采样时，每个体素保留最先读到的有效点及其原始字段，跳过坐标包含 `NaN` 或无穷值的点。`--voxel-size` 默认是 `0`，用于全量合并。
+使用其他路径时，更新 BTC 重定位配置中的 `btc_db_file` 和 `map_pcd_file`，并将持续定位配置中的 `prior_map_path` 指向同一份地图。[BTC 重定位配置](src/btc_desc/config/relocalization_t1.yaml) · [持续定位配置](src/prior_map_localization/config/localization.yaml)
 
-省略输出路径时，地图保存为输入目录下的 `merged_map.pcd`。可以用第二个位置参数或 ROS 2 的 `output_file` 参数指定其他输出路径。输出路径需指向新文件。
+### 2. 按顺序启动
 
-```bash
-ros2 run fast_lio merge_pcd --ros-args \
-  -p input_dir:=src/FAST_LIO/PCD \
-  -p include_tail:=true -p voxel_size:=0.2
-```
+每步使用一个终端。[`scripts/relocalization_env.bash`](scripts/relocalization_env.bash) 为各脚本设置 `ROS_LOCALHOST_ONLY=1` 和默认 `ROS_DOMAIN_ID=87`。若覆盖 `ROS_DOMAIN_ID`，所有在线节点、数据源和检查终端都要使用同一个值。
 
-### BTC 描述子建库与回环查询
+| 顺序 | 命令 | 作用 |
+| --- | --- | --- |
+| 1 | `bash 1-prior_relocalization.sh` | 持续定位节点等待 `/initialpose`，初始化后融合里程计与先验地图并发布 `/localization`。 |
+| 2 | `bash 2-lio_relocalization.sh` | FAST-LIO 加载 `mid360_localization.yaml`，发布 `/Odometry`、`/cloud_registered` 和 `/cloud_registered_body`。 |
+| 3 | `bash 3-btc_relocalization.sh` | 同步体坐标系点云与里程计，检索 BTC 库，用鲁棒点到面 ICP 精配准，多帧一致后发布 `/initialpose`。 |
+| 4（可选） | `bash 4-rviz_relocalization.sh` | 在 `map` 坐标系中显示先验地图、当前扫描和定位结果。 |
+| 5 | `bash 5-play_relocalization.sh` | 前面的节点就绪后，回放 `data/go2/t2.db3` 中的 `/livox/lidar` 和 `/livox/imu`。 |
 
-两个节点都是一次性批处理：跑完提取/查询就自己退出，不需要 `spin`，也不会订阅或发布任何话题。
+使用实机作为在线输入时，第 5 步改为 `ROS_DOMAIN_ID=87 bash scripts/show_lidar.sh`，域 ID 与前面的终端保持一致。
 
-建库（把先验地图的点云逐帧提取成 BTC 描述子数据库）：
+### 3. 确认定位结果
 
-```bash
-ros2 launch btc_desc btc_desc_get.launch.py
-```
+另开终端执行 `source scripts/relocalization_env.bash`，再用 `ros2 topic echo /btc_relocalization_node/status` 查看诊断。BTC 节点确认交接后会进入 `STANDBY`，诊断中的 `reason` 为 `HANDOFF_CONFIRMED`。用 `ros2 topic echo /localization` 查看 `map` 坐标系下的持续位姿，也可在 RViz 中观察当前扫描与先验地图是否对齐。
 
-回环查询（加载上一步的数据库，对新的扫描序列检索回环并写出 CSV）：
+## 相关文档
 
-```bash
-ros2 launch btc_desc btc_desc_query.launch.py
-```
-
-如果查询帧没有位姿（把查询节点当重定位粗匹配用），加 `no_pose:=true`：帧数按点云序号推导、一律用恒等位姿，
-输出 CSV 里的位姿就是查询帧在 map 系下的位姿（详见 [docs/输入数据最小规范.md](src/btc_desc/docs/输入数据最小规范.md) 第 4 节）：
-
-```bash
-ros2 launch btc_desc btc_desc_query.launch.py data_root:=/path/to/btc_input no_pose:=true
-```
-
-跨序列重定位（查询帧和建库不共享时间轴）时再加 `skip_near_num:=0`：查询帧号接在库尾之后，默认的帧号差过滤
-会把库尾 100 帧挡在候选之外，置 0 关掉这个过滤（参数默认 −1，表示沿用算法参数文件里的值）：
-
-```bash
-ros2 launch btc_desc btc_desc_query.launch.py data_root:=/path/to/btc_input no_pose:=true skip_near_num:=0
-```
-
-两个 launch 都用 `data_root` 指定数据集根目录，默认 `/home/rex/project/rosbag_extract/btc_input`：
-
-```bash
-ros2 launch btc_desc btc_desc_get.launch.py data_root:=/path/to/btc_input
-ros2 launch btc_desc btc_desc_get.launch.py data_root:=/path/to/btc_input force_rebuild:=true
-```
-
-也可以直接跑节点（`-r __ns:=/` 之类按需加，这里只是最短形式）：
-
-```bash
-ros2 run btc_desc btc_desc_get_node --ros-args \
-  -p setting_path:=/path/to/config/config_outdoor.yaml \
-  -p pcds_dir:=/path/to/campus1/velodyne \
-  -p pose_file:=/path/to/campus1/pose.txt \
-  -p btc_db_file:=/path/to/campus1/btc_db.bin
-```
-
-#### 从 rosbag2 数据包生成输入数据
-
-`ros2bag_extract` 从 ROS 2 db3 包中自动识别 Livox `CustomMsg` 和 `sensor_msgs/msg/PointCloud2`。输出的 PCD 帧与 `pose.txt` 逐帧对齐，位姿来自 FAST-LIO 的 `/Odometry`，并乘上雷达-IMU 外参。
-
-```bash
-# 全序列抽取，输出 <out>/<name>/{velodyne/000000.pcd …, pose.txt}
-ros2 run ros2bag_extract extract --bag /path/to/campus1.db3 \
-  --odom-bag /path/to/lio_campus1 --extrinsic /path/to/campus.yaml \
-  --out /path/to/btc_input
-
-# 快捷测试：前一半帧建库、后一半帧做查询，跑完打印上面两条 launch 命令
-ros2 run ros2bag_extract quicktest --bag /path/to/campus1.db3 \
-  --odom-bag /path/to/lio_campus1 --extrinsic /path/to/campus.yaml \
-  --out /path/to/btc_input
-```
-
-里程计取时间最近的 sample，超过 30 ms（`--sync-tol`）的雷达帧直接丢弃，因此输出帧数可能少于包里的雷达帧数；
-`--every-n` 抽样、`--min-dist` 按移动距离抽稀。参数和输出格式详见 [src/ros2bag_extract/README.md](src/ros2bag_extract/README.md)。
-
-另外 `export` 子命令导出时间对齐的点云和相机图像（JPEG 原样落盘，不解码），用于多传感器数据：
-
-```bash
-ros2 run ros2bag_extract export --bag /path/to/campus2.db3 \
-  --out /path/to/frame_export --every-n 2
-# 输出 <out>/<name>/{velodyne/000000.pcd, image/000000.jpg, index.csv}
-```
-
-#### 数据集目录约定
-
-`data_root` 下的结构（对应 `data/btc_input` 的样例组织）：
-
-```text
-<data_root>/
-├── campus1/                 # 建图序列
-│   ├── velodyne/000000.pcd …
-│   ├── pose.txt
-│   └── btc_db.bin           # btc_desc_get 生成
-├── campus1_db/btc_db.bin    # 建好的库，供 query 读取
-└── campus1_query/           # 待查询序列
-    ├── velodyne/000000.pcd …
-    ├── pose.txt             # no_pose:=true 时可省略
-    └── loop_result.csv      # btc_desc_query 生成
-```
-
-数据格式（PCD 头、位姿 8 列与坐标系约定）见 [docs/输入数据最小规范.md](src/btc_desc/docs/输入数据最小规范.md)。
-
-#### 节点参数
-
-`btc_desc_get_node`：
-
-| 参数 | 类型 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `setting_path` | string | `""` | 算法参数 YAML（`config/config_outdoor.yaml` 或 `config_indoor.yaml`） |
-| `pcds_dir` | string | `""` | 建图序列点云目录，帧名为 `%06d.pcd` |
-| `pose_file` | string | `""` | 建图序列位姿文件 |
-| `btc_db_file` | string | `""` | 描述子数据库输出路径，留空时放在 `pose_file` 同目录的 `btc_db.bin` |
-| `force_rebuild` | bool | `false` | 数据库已存在时是否丢弃重新提取 |
-| `cloud_overlap_thr` | double | `0.5` | 历史遗留参数，当前代码未使用 |
-
-`btc_desc_query_node`：
-
-| 参数 | 类型 | 默认值 | 说明 |
-| --- | --- | --- | --- |
-| `setting_path` | string | `""` | 算法参数 YAML |
-| `btc_db_file` | string | `""` | 要加载的描述子数据库 |
-| `query_pcds_dir` | string | `""` | 待查询点云目录 |
-| `query_pose_file` | string | `""` | 待查询位姿文件，`no_pose` 为 true 时忽略 |
-| `no_pose` | bool | `true` | 按点云最大序号推导帧数，用恒等位姿查询，CSV 的平移和四元数给出查询帧在 map 系下的粗位姿 |
-| `skip_near_num` | int | `-1` | 候选过滤的帧号间隔，`-1` 表示沿用算法参数文件；跨序列重定位时置 `0` 关掉过滤（否则库尾 100 帧永远进不了候选） |
-| `output_csv` | string | `""` | 回环结果 CSV，留空时放在 `query_pose_file` 同目录的 `loop_result.csv`；`no_pose` 下放在 `query_pcds_dir` 的上一级 |
-
-### 快速鲁棒 ICP 配准
-
-BTC 给出回环候选和粗位姿，`fast_robust_icp` 用局部点云对齐精化该位姿。本包把上游 Fast-Robust-ICP 的命令行程序封装成 ROS 2 节点。通用节点的文件与话题模式由 `source_file` 和 `target_file` 决定。[Fast-Robust-ICP](https://github.com/yaoyx689/Fast-Robust-ICP)
-
-文件模式（读两帧点云、配准一次，把结果写到 `out_dir`）：
-
-```bash
-ros2 launch fast_robust_icp fricp.launch.py \
-  source_file:=$(ros2 pkg prefix fast_robust_icp)/share/fast_robust_icp/data/source.ply \
-  target_file:=$(ros2 pkg prefix fast_robust_icp)/share/fast_robust_icp/data/target.ply \
-  out_dir:=/tmp/fricp_out
-```
-
-跑完写出 `m3trans.txt`（4×4 变换，源点云 → 目标点云）和 `m3reg_pc.ply`（对齐后的源点云）。
-
-输入格式支持 `.ply` / `.obj` / `.pcd`：PCD 的 `ascii`、`binary`、`binary_compressed`（含 LZF 解压）都能读，解析器是包内自研的、不依赖 PCL；法向字段 `normal_x/nx`、颜色字段打包 `rgb` 或分开的 `r/g/b` 都会保留，其它字段忽略。输出点云格式跟随输入源点云——`.pcd` 输入写 `m3reg_pc.pcd`（二进制 PCD），`.ply` / `.obj` 输入写 `m3reg_pc.ply`。
-
-话题模式（订阅两路 `PointCloud2`，`std_srvs/Trigger` 服务触发配准，结果发布到 `~/registered_cloud` 与 `~/transform`）：
-
-```bash
-ros2 launch fast_robust_icp fricp.launch.py   # 默认订阅 /fricp/source、/fricp/target
-ros2 service call /fricp_node/register std_srvs/srv/Trigger "{}"
-```
-
-默认 `method:=3`（鲁棒 ICP）；`method:=0`～`7` 可切换 ICP、AA-ICP、FICP、RICP、点到面 ICP、鲁棒点到面 ICP、SparseICP、Sparse 点到面，其中点到面（4/5/7）要求目标点云带法向。常用参数还有 `max_icp`、`stop`、`center_align`、`use_init`+`init_trans_file`、`out_dir`、`auto_register`。完整参数表、接口说明以及和上游实现的差异见 [src/fast_robust_icp/README.md](src/fast_robust_icp/README.md)，`ros2 launch fast_robust_icp fricp.launch.py --show-args` 也能直接列出全部参数。
-
-重定位批处理用 `fricp_reloc_node`。先用上面的 BTC 查询生成带完整四元数的 `loop_result.csv`，再逐帧对齐到先验地图的局部子图。节点输出 `reloc_result.csv`（位姿、内点率、修正量、来源），也可以保存每帧的 4×4 变换。
-
-```bash
-ros2 launch fast_robust_icp fricp_reloc.launch.py \
-  loop_csv:=/home/rex/data/campus/btc_input/campus1_query/loop_result.csv \
-  map_pcd_dir:=/home/rex/data/campus/btc_input/campus1/velodyne \
-  map_pose_file:=/home/rex/data/campus/btc_input/campus1/pose.txt \
-  query_pcd_dir:=/home/rex/data/campus/btc_input/campus1_query/velodyne \
-  output_csv:=/home/rex/data/campus/btc_input/campus1_query/reloc_result.csv \
-  out_trans_dir:=/home/rex/data/campus/btc_input/campus1_query/reloc_trans \
-  save_transforms:=true
-```
-
-批量模式直接从完整 BTC 位姿开始配准。`method:=5` 为默认的鲁棒点到面 ICP，`method:=4` 为普通点到面 ICP。[接入数据流](src/fast_robust_icp/docs/BTC回环精配准接入.md) · [校园实验与评价局限](src/fast_robust_icp/docs/精度评估与局限.md)
-
-## 内存检测
-
-`src/btc_desc/scripts/sanitizer.sh` 封装了 ASan/UBSan 的开关和运行环境，用法见 [docs/内存检测使用说明.md](src/btc_desc/docs/内存检测使用说明.md)。
+- [BTC 点云与位姿文件规范](src/btc_desc/docs/输入数据最小规范.md)
+- [快速鲁棒 ICP 的文件、话题及批处理模式](src/fast_robust_icp/README.md)
+- [BTC 回环结果与 ICP 批处理的接入方式](src/fast_robust_icp/docs/BTC回环精配准接入.md)
+- [BTC 内存检测](src/btc_desc/docs/内存检测使用说明.md)
